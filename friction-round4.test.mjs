@@ -253,7 +253,7 @@ test('CLI: friction explain / resolve take an origin for a page-level command', 
 
 test('MCP and CLI documents the new params (plan, applySuggestions) and the page-level origin', () => {
   const mcp = fs.readFileSync(path.join(here, 'mcp-server.mjs'), 'utf8');
-  assert.match(mcp, /crv_preflight \{stores\?, selector\?, plan\?\}/);
+  assert.match(mcp, /crv_preflight \{stores\?, selector\?, plan\?(?:, checkFresh\?)?\}/);
   assert.match(mcp, /end \{id\?, trace\?, applySuggestions\?\}/);
   assert.match(mcp, /selector = origin/);
   assert.match(mcp, /type may also be macro|verity|type/);

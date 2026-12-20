@@ -8,7 +8,16 @@
 //   computeReadDelta   previous full result vs new one -> only what changed
 
 const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-export const sizeOf = (v) => JSON.stringify(v).length;
+export const sizeOf = (v) => (v === undefined ? 0 : (JSON.stringify(v)?.length ?? 0));
+
+function fastKey(v) {
+  if (typeof v === 'string') return `s:${v}`;
+  if (typeof v === 'number') return `n:${v}`;
+  if (typeof v === 'boolean') return `b:${v}`;
+  if (v === null) return 'null';
+  if (v === undefined) return 'undef';
+  return `j:${JSON.stringify(v)}`;
+}
 
 const MIN_TABLE_ROWS = 3;
 const SAMPLE_STRING_CHARS = 120;
@@ -36,8 +45,21 @@ export function tabulate(result) {
     if (Array.isArray(value) && value.length >= MIN_TABLE_ROWS && value.every(isPlain)) {
       const columns = columnsOf(value);
       if (columns.length >= 2) {
-        const sparse = value.some((r) => Object.keys(r).length !== columns.length);
-        out[key] = { columns, rows: value.map((r) => columns.map((c) => (Object.prototype.hasOwnProperty.call(r, c) ? r[c] : null))), ...(sparse ? { sparse: true } : {}) };
+        let sparse = false;
+        const rows = value.map((r) => {
+          const row = new Array(columns.length);
+          for (let i = 0; i < columns.length; i++) {
+            const c = columns[i];
+            if (Object.prototype.hasOwnProperty.call(r, c)) {
+              row[i] = r[c];
+            } else {
+              row[i] = null;
+              sparse = true;
+            }
+          }
+          return row;
+        });
+        out[key] = { columns, rows, ...(sparse ? { sparse: true } : {}) };
         changed = true;
         continue;
       }
@@ -113,12 +135,25 @@ const ID_CANDIDATES = ['id', 'key', 'uuid', 'seq', 'requestId'];
 // A field every row in both arrays has, whose values are unique in each -
 // otherwise rows cannot be matched by identity.
 function identityField(prevRows, nextRows, hint) {
-  const candidates = [...(typeof hint === 'string' ? [hint] : []), ...ID_CANDIDATES];
+  const candidates = typeof hint === 'string' ? [hint, ...ID_CANDIDATES] : ID_CANDIDATES;
   for (const field of candidates) {
-    const all = [...prevRows, ...nextRows];
-    if (!all.every((r) => isPlain(r) && Object.prototype.hasOwnProperty.call(r, field))) continue;
-    const unique = (rows) => new Set(rows.map((r) => JSON.stringify(r[field]))).size === rows.length;
-    if (unique(prevRows) && unique(nextRows)) return field;
+    let valid = true;
+    const prevSeen = new Set();
+    for (const r of prevRows) {
+      if (!isPlain(r) || !Object.prototype.hasOwnProperty.call(r, field)) { valid = false; break; }
+      const k = fastKey(r[field]);
+      if (prevSeen.has(k)) { valid = false; break; }
+      prevSeen.add(k);
+    }
+    if (!valid) continue;
+    const nextSeen = new Set();
+    for (const r of nextRows) {
+      if (!isPlain(r) || !Object.prototype.hasOwnProperty.call(r, field)) { valid = false; break; }
+      const k = fastKey(r[field]);
+      if (nextSeen.has(k)) { valid = false; break; }
+      nextSeen.add(k);
+    }
+    if (valid) return field;
   }
   return null;
 }
@@ -127,16 +162,28 @@ function diffArrays(prev, next, keyPathHint) {
   const bothRows = prev.every(isPlain) && next.every(isPlain);
   const field = bothRows && (prev.length || next.length) ? identityField(prev, next, keyPathHint) : null;
   if (field) {
-    const prevById = new Map(prev.map((r) => [JSON.stringify(r[field]), r]));
-    const nextIds = new Set(next.map((r) => JSON.stringify(r[field])));
+    const prevById = new Map();
+    const prevEntries = new Array(prev.length);
+    for (let i = 0; i < prev.length; i++) {
+      const r = prev[i];
+      const id = fastKey(r[field]);
+      prevById.set(id, r);
+      prevEntries[i] = [id, r];
+    }
+    const nextIds = new Set();
     const added = [];
     const changed = [];
     for (const r of next) {
-      const id = JSON.stringify(r[field]);
-      if (!prevById.has(id)) added.push(r);
-      else if (!sameJson(prevById.get(id), r)) changed.push(r);
+      const id = fastKey(r[field]);
+      nextIds.add(id);
+      const old = prevById.get(id);
+      if (old === undefined) added.push(r);
+      else if (!sameJson(old, r)) changed.push(r);
     }
-    const removed = prev.filter((r) => !nextIds.has(JSON.stringify(r[field]))).map((r) => r[field]);
+    const removed = [];
+    for (const [id, r] of prevEntries) {
+      if (!nextIds.has(id)) removed.push(r[field]);
+    }
     return { by: field, prevCount: prev.length, nextCount: next.length, ...(added.length ? { added } : {}), ...(changed.length ? { changed } : {}), ...(removed.length ? { removed } : {}) };
   }
   // No stable id (net.log / console.log entries): match by content. A row edited in

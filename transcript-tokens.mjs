@@ -182,7 +182,7 @@ export function readTranscripts(files, opts = {}) {
   const all = { samples: [], transcripts: [] };
   for (const file of files) {
     let text;
-    try { text = fs.readFileSync(file, 'utf8'); } catch (err) { all.transcripts.push({ file, error: err.message }); continue; }
+    try { text = readTranscriptFile(file); } catch (err) { all.transcripts.push({ file, error: err.message }); continue; }
     const { samples, stats } = extractGaps(text, opts);
     all.samples.push(...samples);
     all.transcripts.push({ file, ...stats });

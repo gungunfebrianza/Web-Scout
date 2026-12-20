@@ -15,9 +15,11 @@
 // unchanged single-tab behavior) connects as 'default'.
 
 (function initWebScout() {
+  if (window.__webscoutActive) return;
   const params = new URLSearchParams(location.search);
   const active = params.get('webscout') === '1' || localStorage.getItem('webscout_enabled') === '1';
   if (!active) return;
+  window.__webscoutActive = true;
 
   const port = params.get('webscout_port') || 8973;
   const agentName = params.get('webscout_name');
@@ -37,7 +39,7 @@
   const loadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   // Hash of this file, sent on connect so the relay can tell a tab still running
   // an older inject.js from the one on disk. Restamp with `node build-id.mjs --stamp`.
-  const AGENT_BUILD = '02b2c02a6b62';
+  const AGENT_BUILD = '3d64bb076d7f';
   // Sent once per connect (same lifecycle as loadId - a real navigation only, never
   // an in-page reconnect) so the relay can pin a session to the origin it was started
   // against and warn/refuse when a later command targets a DIFFERENT origin under the
@@ -73,13 +75,19 @@
   let pageEpoch = 0;
   new MutationObserver((records) => { pageEpoch += records.length; })
     .observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+  const seenEpochTx = new WeakSet();
   for (const name of ['put', 'add', 'delete', 'clear']) {
     const original = IDBObjectStore.prototype[name];
     if (typeof original !== 'function') continue;
     IDBObjectStore.prototype[name] = function webScoutEpochWrap(...args) {
       pageEpoch += 1;
-      // the write is only readable once its transaction commits
-      try { this.transaction.addEventListener('complete', () => { pageEpoch += 1; }, { once: true }); } catch { /* transaction already finished */ }
+      try {
+        const tx = this.transaction;
+        if (tx && !seenEpochTx.has(tx)) {
+          seenEpochTx.add(tx);
+          tx.addEventListener('complete', () => { pageEpoch += 1; }, { once: true });
+        }
+      } catch { /* transaction already finished */ }
       return original.apply(this, args);
     };
   }
@@ -100,10 +108,18 @@
     if (queue.length > MAX_PENDING_EVENTS) queue.shift();
   }
 
+  const MAX_WS_BUFFERED = 4 * 1024 * 1024;
   function flushQueue(type, queue) {
     if (!queue.length || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const entries = queue.splice(0, queue.length);
-    ws.send(JSON.stringify({ kind: 'event', type, entries }));
+    if (ws.bufferedAmount > MAX_WS_BUFFERED) return;
+    const entries = queue.splice(0, Math.min(queue.length, EVENT_BATCH_CAP * 4));
+    try {
+      ws.send(JSON.stringify({ kind: 'event', type, entries }));
+    } catch {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        if (queue.length < MAX_PENDING_EVENTS) queue.unshift(entries[i]);
+      }
+    }
   }
 
   setInterval(() => {
@@ -150,33 +166,85 @@
     if (pendingNet.length >= EVENT_BATCH_CAP) flushQueue('net', pendingNet);
   }
 
-  const realFetch = window.fetch.bind(window);
-  window.fetch = async function webScoutFetch(input, init) {
-    const url = typeof input === 'string' ? input : input?.url;
-    const method = (init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
-    const startedAt = new Date().toISOString();
+  function safeRecordNet(entry) {
+    try { recordNet(entry); } catch { /* never break host app fetch/xhr */ }
+  }
+
+  // Bounded preview reader: reads at most NET_BODY_CAPTURE_LIMIT chars from a cloned
+  // ReadableStream and cancels it so streaming/SSE responses never hang and multi-MB
+  // payloads are never buffered in full.
+  async function readBoundedPreview(res) {
+    const cloned = res.clone();
+    if (!cloned.body || typeof cloned.body.getReader !== 'function') {
+      const text = await cloned.text();
+      return { bodyPreview: text.slice(0, NET_BODY_CAPTURE_LIMIT), bodyTruncated: text.length > NET_BODY_CAPTURE_LIMIT };
+    }
+    const reader = cloned.body.getReader();
+    const decoder = new TextDecoder();
+    let out = '';
+    let truncated = false;
     try {
-      const res = await realFetch(input, init);
-      const entry = { via: 'fetch', method, url, status: res.status, startedAt, endedAt: new Date().toISOString() };
-      if (urlMatchesCaptureFilter(url)) {
-        try {
-          const text = await res.clone().text();
-          entry.bodyPreview = text.slice(0, NET_BODY_CAPTURE_LIMIT);
-          entry.bodyTruncated = text.length > NET_BODY_CAPTURE_LIMIT;
-        } catch (bodyErr) {
-          entry.bodyPreview = `[body capture failed: ${bodyErr.message}]`;
+      while (out.length <= NET_BODY_CAPTURE_LIMIT) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        out += decoder.decode(value, { stream: true });
+        if (out.length > NET_BODY_CAPTURE_LIMIT) {
+          truncated = true;
+          try { await reader.cancel(); } catch { /* ignore */ }
+          break;
         }
       }
-      recordNet(entry);
-      return res;
+      if (!truncated) out += decoder.decode();
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    return { bodyPreview: out.slice(0, NET_BODY_CAPTURE_LIMIT), bodyTruncated: truncated || out.length > NET_BODY_CAPTURE_LIMIT };
+  }
+
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async function webScoutFetch(input, init) {
+    const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input?.url ?? (input != null ? String(input) : undefined)));
+    const method = (init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
+    const startedAt = new Date().toISOString();
+    let res;
+    try {
+      res = await realFetch(input, init);
     } catch (err) {
-      recordNet({ via: 'fetch', method, url, error: String(err), startedAt, endedAt: new Date().toISOString() });
+      safeRecordNet({ via: 'fetch', method, url, error: String(err), startedAt, endedAt: new Date().toISOString() });
       throw err;
     }
+    const entry = { via: 'fetch', method, url, status: res.status, startedAt, endedAt: new Date().toISOString() };
+    const ct = (res.headers?.get?.('content-type') || '').toLowerCase();
+    const isStream = ct.includes('text/event-stream');
+    if (urlMatchesCaptureFilter(url)) {
+      if (isStream) {
+        // Never block streaming responses: capture first 4KB chunk asynchronously in background.
+        readBoundedPreview(res).then(({ bodyPreview, bodyTruncated }) => {
+          entry.bodyPreview = bodyPreview;
+          entry.bodyTruncated = bodyTruncated;
+          safeRecordNet(entry);
+        }).catch((bodyErr) => {
+          entry.bodyPreview = `[body capture failed: ${bodyErr?.message || String(bodyErr)}]`;
+          safeRecordNet(entry);
+        });
+      } else {
+        try {
+          const { bodyPreview, bodyTruncated } = await readBoundedPreview(res);
+          entry.bodyPreview = bodyPreview;
+          entry.bodyTruncated = bodyTruncated;
+        } catch (bodyErr) {
+          entry.bodyPreview = `[body capture failed: ${bodyErr?.message || String(bodyErr)}]`;
+        }
+        safeRecordNet(entry);
+      }
+    } else {
+      safeRecordNet(entry);
+    }
+    return res;
   };
 
   const RealXHR = window.XMLHttpRequest;
-  window.XMLHttpRequest = function webScoutXHR() {
+  function webScoutXHR() {
     const xhr = new RealXHR();
     let method = 'GET';
     let url = null;
@@ -184,7 +252,7 @@
     const realOpen = xhr.open.bind(xhr);
     xhr.open = function (m, u, ...rest) {
       method = (m || 'GET').toUpperCase();
-      url = u;
+      url = u instanceof URL ? u.href : (u != null ? String(u) : null);
       return realOpen(m, u, ...rest);
     };
     const realSend = xhr.send.bind(xhr);
@@ -194,19 +262,32 @@
         const entry = { via: 'xhr', method, url, status: xhr.status, startedAt, endedAt: new Date().toISOString() };
         if (urlMatchesCaptureFilter(url)) {
           try {
-            const text = xhr.responseText;
-            entry.bodyPreview = text.slice(0, NET_BODY_CAPTURE_LIMIT);
-            entry.bodyTruncated = text.length > NET_BODY_CAPTURE_LIMIT;
+            if (!xhr.responseType || xhr.responseType === 'text') {
+              const text = xhr.responseText;
+              entry.bodyPreview = text.slice(0, NET_BODY_CAPTURE_LIMIT);
+              entry.bodyTruncated = text.length > NET_BODY_CAPTURE_LIMIT;
+            } else if (xhr.responseType === 'json' && xhr.response !== undefined) {
+              const text = JSON.stringify(xhr.response);
+              entry.bodyPreview = text.slice(0, NET_BODY_CAPTURE_LIMIT);
+              entry.bodyTruncated = text.length > NET_BODY_CAPTURE_LIMIT;
+            } else {
+              entry.bodyPreview = `[non-text responseType: ${xhr.responseType}]`;
+            }
           } catch (bodyErr) {
-            entry.bodyPreview = `[body capture failed: ${bodyErr.message}]`;
+            entry.bodyPreview = `[body capture failed: ${bodyErr?.message || String(bodyErr)}]`;
           }
         }
-        recordNet(entry);
-      });
+        safeRecordNet(entry);
+      }, { once: true });
       return realSend(...args);
     };
     return xhr;
-  };
+  }
+  webScoutXHR.prototype = RealXHR.prototype;
+  for (const k of ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE']) {
+    if (k in RealXHR) webScoutXHR[k] = RealXHR[k];
+  }
+  window.XMLHttpRequest = webScoutXHR;
 
   // ---------- Console/error capture. Wraps console.error/warn preserving
   // call-through (devtools output unchanged) and listens for uncaught
@@ -216,9 +297,13 @@
 
   const consoleLog = [];
   const MAX_CONSOLE_LOG = 500;
+  const MAX_CONSOLE_ARG_CHARS = 8192;
   function stringifyArg(a) {
-    if (typeof a === 'string') return a;
-    try { return JSON.stringify(a); } catch { return String(a); }
+    let s;
+    if (typeof a === 'string') s = a;
+    else { try { s = JSON.stringify(a); } catch { s = String(a); } }
+    if (s === undefined) return 'undefined';
+    return s.length > MAX_CONSOLE_ARG_CHARS ? `${s.slice(0, MAX_CONSOLE_ARG_CHARS)}...(+${s.length - MAX_CONSOLE_ARG_CHARS} chars)` : s;
   }
   function recordConsole(entry) {
     pageEpoch += 1;
@@ -312,14 +397,17 @@
   // metadata specifically so that's never silently forgotten later.
   async function dumpAllStores(storeFilter, where) {
     const db = await openDb();
-    let names = [...db.objectStoreNames];
-    if (Array.isArray(storeFilter) && storeFilter.length) {
-      const wanted = new Set(storeFilter);
-      names = names.filter((n) => wanted.has(n));
+    try {
+      let names = [...db.objectStoreNames];
+      if (Array.isArray(storeFilter) && storeFilter.length) {
+        const wanted = new Set(storeFilter);
+        names = names.filter((n) => wanted.has(n));
+      }
+      const entries = await Promise.all(names.map(async (name) => [name, await readStore(db, name, where)]));
+      return Object.fromEntries(entries);
+    } finally {
+      db.close();
     }
-    const entries = await Promise.all(names.map(async (name) => [name, await readStore(db, name, where)]));
-    db.close();
-    return Object.fromEntries(entries);
   }
 
   // Resolves a selector to exactly one element. `document.querySelector`'s
@@ -451,26 +539,24 @@
     return false;
   }
 
-  function componentDisplayName(fiber) {
-    const t = fiber.type;
-    if (!t) return fiber.stateNode?.constructor?.name || `(fiber tag ${fiber.tag})`;
+  function componentDisplayName(fiber, seen) {
+    const t = fiber?.type;
+    if (!t) return fiber?.stateNode?.constructor?.name || `(fiber tag ${fiber?.tag})`;
     if (typeof t === 'string') return t;
     if (typeof t === 'function') return t.displayName || t.name || 'Anonymous';
     if (t.render) return t.render.displayName || t.render.name || 'ForwardRef'; // forwardRef
-    if (t.type) return componentDisplayName({ type: t.type }); // memo
+    if (t.type) {
+      const s = seen || new Set();
+      if (s.has(t)) return 'Anonymous';
+      s.add(t);
+      return componentDisplayName({ type: t.type }, s); // memo
+    }
     return t.displayName || 'Anonymous';
   }
 
-  // Best-effort JSON-safe copy, same spirit as eval's own __unserializable
-  // fallback but applied per-VALUE so one bad field can't blank out the
-  // whole props/state object (props/state routinely hold event-handler
-  // functions, DOM node refs, and circular structures - none JSON-safe).
-  // depth/array/key/string caps mirror dom.query's own outerHTML/text caps -
-  // component state can be arbitrarily large (a whole store landed in one
-  // hook is a real case) and this must stay a debugging snapshot, not a
-  // full dump.
-  function safeSerialize(value, seen, depth) {
+  function safeSerialize(value, ancestors, depth, budget) {
     const d = depth === undefined ? 0 : depth;
+    const b = budget || { nodes: 0, maxNodes: 500 };
     const MAX_DEPTH = 6;
     const MAX_ARRAY = 50;
     const MAX_KEYS = 50;
@@ -484,28 +570,44 @@
     if (t === 'symbol') return value.toString();
     if (value instanceof Node) return `[DOMNode <${value.nodeName ? value.nodeName.toLowerCase() : '?'}>]`;
     if (d >= MAX_DEPTH) return '[max depth reached]';
-    const s = seen || new WeakSet();
+    if (b.nodes >= b.maxNodes) return '[max nodes reached]';
+    b.nodes += 1;
+    const s = ancestors || new Set();
     if (t === 'object') {
       if (s.has(value)) return '[circular]';
       s.add(value);
-      if (Array.isArray(value)) {
-        const out = value.slice(0, MAX_ARRAY).map((v) => safeSerialize(v, s, d + 1));
-        if (value.length > MAX_ARRAY) out.push(`...(${value.length - MAX_ARRAY} more)`);
+      try {
+        if (Array.isArray(value)) {
+          const out = value.slice(0, MAX_ARRAY).map((v) => safeSerialize(v, s, d + 1, b));
+          if (value.length > MAX_ARRAY) out.push(`...(${value.length - MAX_ARRAY} more)`);
+          return out;
+        }
+        if (value instanceof Map) {
+          const entries = [];
+          for (const [k, v] of value.entries()) {
+            if (entries.length >= MAX_ARRAY) break;
+            entries.push([safeSerialize(k, s, d + 1, b), safeSerialize(v, s, d + 1, b)]);
+          }
+          return { __type: 'Map', size: value.size, entries };
+        }
+        if (value instanceof Set) {
+          const values = [];
+          for (const v of value.values()) {
+            if (values.length >= MAX_ARRAY) break;
+            values.push(safeSerialize(v, s, d + 1, b));
+          }
+          return { __type: 'Set', size: value.size, values };
+        }
+        const keys = Object.keys(value);
+        const out = {};
+        for (const k of keys.slice(0, MAX_KEYS)) {
+          try { out[k] = safeSerialize(value[k], s, d + 1, b); } catch (err) { out[k] = `[unreadable: ${err.message}]`; }
+        }
+        if (keys.length > MAX_KEYS) out.__truncatedKeys = keys.length - MAX_KEYS;
         return out;
+      } finally {
+        s.delete(value);
       }
-      if (value instanceof Map) {
-        return { __type: 'Map', size: value.size, entries: [...value.entries()].slice(0, MAX_ARRAY).map(([k, v]) => [safeSerialize(k, s, d + 1), safeSerialize(v, s, d + 1)]) };
-      }
-      if (value instanceof Set) {
-        return { __type: 'Set', size: value.size, values: [...value.values()].slice(0, MAX_ARRAY).map((v) => safeSerialize(v, s, d + 1)) };
-      }
-      const keys = Object.keys(value);
-      const out = {};
-      for (const k of keys.slice(0, MAX_KEYS)) {
-        try { out[k] = safeSerialize(value[k], s, d + 1); } catch (err) { out[k] = `[unreadable: ${err.message}]`; }
-      }
-      if (keys.length > MAX_KEYS) out.__truncatedKeys = keys.length - MAX_KEYS;
-      return out;
     }
     return String(value);
   }
@@ -537,12 +639,18 @@
   // almost always a HostComponent (a real DOM element) - the component that
   // actually OWNS that node's props/state is always an ancestor in fiber
   // terms, never the host fiber itself.
+  const MAX_FIBER_STEPS = 500;
   function findComponentFiber(hostFiber) {
     let fiber = hostFiber;
-    while (fiber && !isComponentType(fiber.type)) {
+    const seen = new Set();
+    let steps = 0;
+    while (fiber && !isComponentType(fiber.type) && steps < MAX_FIBER_STEPS) {
+      if (seen.has(fiber)) return null;
+      seen.add(fiber);
       fiber = fiber.return;
+      steps += 1;
     }
-    return fiber;
+    return fiber && isComponentType(fiber.type) ? fiber : null;
   }
 
   function isClassFiber(fiber) {
@@ -605,24 +713,27 @@
   function inlineComputedStyles(sourceRoot, cloneRoot) {
     const srcAll = [sourceRoot, ...sourceRoot.querySelectorAll('*')];
     const cloneAll = [cloneRoot, ...cloneRoot.querySelectorAll('*')];
-    for (let i = 0; i < srcAll.length; i += 1) {
+    const len = Math.min(srcAll.length, cloneAll.length);
+    for (let i = 0; i < len; i += 1) {
       const cs = getComputedStyle(srcAll[i]);
       cloneAll[i].setAttribute('style', cs.cssText);
     }
   }
 
+  const MAX_SCREENSHOT_DIM = 4096;
   async function captureScreenshot(selector) {
     const el = selector ? document.querySelector(selector) : document.documentElement;
     if (!el) throw new Error(`no element matches selector: ${selector}`);
     const rect = el.getBoundingClientRect();
-    const width = Math.max(1, Math.ceil(rect.width) || el.scrollWidth || window.innerWidth);
-    const height = Math.max(1, Math.ceil(rect.height) || el.scrollHeight || window.innerHeight);
+    const width = Math.min(MAX_SCREENSHOT_DIM, Math.max(1, Math.ceil(rect.width) || el.scrollWidth || window.innerWidth));
+    const height = Math.min(MAX_SCREENSHOT_DIM, Math.max(1, Math.ceil(rect.height) || el.scrollHeight || window.innerHeight));
     const clone = el.cloneNode(true);
     inlineComputedStyles(el, clone);
     const xml = new XMLSerializer().serializeToString(clone);
     const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml" style="all:initial">${xml}</div></foreignObject></svg>`;
     const svgBlob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(svgBlob);
+    let canvas = null;
     try {
       const img = await new Promise((resolve, reject) => {
         const image = new Image();
@@ -630,13 +741,14 @@
         image.onerror = () => reject(new Error('screenshot rasterization failed - likely cross-origin content or CSS this simplified renderer cannot handle'));
         image.src = url;
       });
-      const canvas = document.createElement('canvas');
+      canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       ctx.drawImage(img, 0, 0, width, height);
       return { dataUrl: canvas.toDataURL('image/png'), width, height };
     } finally {
+      if (canvas) { canvas.width = 0; canvas.height = 0; }
       URL.revokeObjectURL(url);
     }
   }
@@ -699,32 +811,34 @@
     // never the values themselves, so this stays a template, not a dump.
     'idb.seedTemplate': async ({ store } = {}) => {
       const db = await openDb();
-      if (!db.objectStoreNames.contains(store)) {
+      try {
+        if (!db.objectStoreNames.contains(store)) {
+          throw new Error(`no such store: ${store}`);
+        }
+        const tx = db.transaction(store, 'readonly');
+        const os = tx.objectStore(store);
+        const keyPath = os.keyPath;
+        const autoIncrement = os.autoIncrement;
+        const indexes = [...os.indexNames].map((name) => {
+          const idx = os.index(name);
+          return { name, keyPath: idx.keyPath, unique: idx.unique, multiEntry: idx.multiEntry };
+        });
+        const countReq = os.count();
+        const cursorReq = os.openCursor();
+        const [rowCount, exampleRow] = await Promise.all([
+          new Promise((resolve, reject) => { countReq.onsuccess = () => resolve(countReq.result); countReq.onerror = () => reject(countReq.error); }),
+          new Promise((resolve, reject) => { cursorReq.onsuccess = () => resolve(cursorReq.result ? cursorReq.result.value : null); cursorReq.onerror = () => reject(cursorReq.error); }),
+        ]);
+        return {
+          store, keyPath, autoIncrement, indexes, rowCount,
+          shape: exampleRow ? shapeOf(exampleRow) : null,
+          note: rowCount === 0
+            ? 'store is empty - only keyPath/indexes are real structure here, no example row to shape'
+            : 'shape is field names + value TYPES from one real row, not a data dump - no values included',
+        };
+      } finally {
         db.close();
-        throw new Error(`no such store: ${store}`);
       }
-      const tx = db.transaction(store, 'readonly');
-      const os = tx.objectStore(store);
-      const keyPath = os.keyPath;
-      const autoIncrement = os.autoIncrement;
-      const indexes = [...os.indexNames].map((name) => {
-        const idx = os.index(name);
-        return { name, keyPath: idx.keyPath, unique: idx.unique, multiEntry: idx.multiEntry };
-      });
-      const countReq = os.count();
-      const cursorReq = os.openCursor();
-      const [rowCount, exampleRow] = await Promise.all([
-        new Promise((resolve, reject) => { countReq.onsuccess = () => resolve(countReq.result); countReq.onerror = () => reject(countReq.error); }),
-        new Promise((resolve, reject) => { cursorReq.onsuccess = () => resolve(cursorReq.result ? cursorReq.result.value : null); cursorReq.onerror = () => reject(cursorReq.error); }),
-      ]);
-      db.close();
-      return {
-        store, keyPath, autoIncrement, indexes, rowCount,
-        shape: exampleRow ? shapeOf(exampleRow) : null,
-        note: rowCount === 0
-          ? 'store is empty - only keyPath/indexes are real structure here, no example row to shape'
-          : 'shape is field names + value TYPES from one real row, not a data dump - no values included',
-      };
     },
     // Biased, not hard-scoped, toward the same "prefer a rendered match"
     // rule as dom.click/dom.fill: `querySelector`'s own first-DOM-order
@@ -857,22 +971,45 @@
         return;
       }
       const { el, autoPickedFromAmbiguous, filteredHiddenCount } = target;
+      // Selector stability hint: only computed when the caller used a brittle selector
+      // (nth-child/nth-of-type, deep > chain, or --nth > 0) and the element has a stable hook.
+      let altSelector;
+      try {
+        const isBrittle = (nth !== undefined && Number(nth) > 0) || /:nth-(child|of-type)\b/i.test(selector) || (selector.match(/>/g)?.length ?? 0) >= 3;
+        if (isBrittle && el && typeof el.getAttribute === 'function') {
+          const id = el.getAttribute('id');
+          const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
+          const aria = el.getAttribute('aria-label');
+          const name = el.getAttribute('name');
+          const escAttr = (v) => String(v).replace(/["\\]/g, '\\$&');
+          const candidate = (id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) && document.querySelectorAll(`#${id}`).length === 1) ? `#${id}`
+            : (testId && document.querySelectorAll(`[data-testid="${escAttr(testId)}"]`).length === 1) ? `[data-testid="${escAttr(testId)}"]`
+            : (aria && document.querySelectorAll(`[aria-label="${escAttr(aria)}"]`).length === 1) ? `[aria-label="${escAttr(aria)}"]`
+            : (name && document.querySelectorAll(`[name="${escAttr(name)}"]`).length === 1) ? `[name="${escAttr(name)}"]`
+            : null;
+          if (candidate && candidate !== selector) altSelector = candidate;
+        }
+      } catch { /* advisory only */ }
       const hrefBefore = location.href;
       let mutated = false;
       const observer = new MutationObserver(() => { mutated = true; });
       observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
-      if (typeof el.click === 'function') {
-        el.click();
-      } else {
-        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      try {
+        if (typeof el.click === 'function') {
+          el.click();
+        } else {
+          el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        }
+      } catch (err) {
+        observer.disconnect();
+        reject(err);
+        return;
       }
       setTimeout(() => {
         observer.disconnect();
-        // hrefBefore/href (not just the boolean) let the relay's route/page FSM (session-viz.mjs
-        // buildRouteMachine) reconstruct which pages a session actually visited, not just that a
-        // nav happened. Only navigation signal this tool captures - no listener elsewhere.
         resolve({
           clicked: true, mutated, hrefChanged: location.href !== hrefBefore, hrefBefore, href: location.href,
+          ...(altSelector ? { altSelector } : {}),
           ...(autoPickedFromAmbiguous ? { autoPickedFromAmbiguous, filteredHiddenCount, note: `selector was ambiguous but exactly one match was visible (offsetParent !== null) - auto-picked it, ${filteredHiddenCount} hidden match(es) skipped. Pass --nth explicitly if this wasn't the intended element.` } : {}),
         });
       }, 200);
@@ -907,17 +1044,18 @@
       let mutated = false;
       const observer = new MutationObserver(() => { mutated = true; });
       observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
-      dispatch('dragstart', source.el);
-      dispatch('dragenter', target.el);
-      // A REAL native drag only fires 'drop' when the browser's own default dragover handling
-      // was prevented (the target opted in) - dispatchEvent does not enforce that gating on its
-      // own (a manually-dispatched 'drop' would fire regardless, confirmed live: an early version
-      // of this always dispatched 'drop' unconditionally and a target with no dragover listener
-      // at all still received it). Checking defaultPrevented here reproduces the real contract
-      // instead of a looser approximation of it.
-      const dropAccepted = dispatch('dragover', target.el).defaultPrevented;
-      if (dropAccepted) dispatch('drop', target.el);
-      dispatch('dragend', source.el);
+      let dropAccepted = false;
+      try {
+        dispatch('dragstart', source.el);
+        dispatch('dragenter', target.el);
+        dropAccepted = dispatch('dragover', target.el).defaultPrevented;
+        if (dropAccepted) dispatch('drop', target.el);
+        dispatch('dragend', source.el);
+      } catch (err) {
+        observer.disconnect();
+        reject(err);
+        return;
+      }
       setTimeout(() => {
         observer.disconnect();
         resolve({ dragged: true, dropAccepted, mutated, hrefChanged: location.href !== hrefBefore, hrefBefore, href: location.href });
@@ -957,24 +1095,32 @@
       const start = Date.now();
       let lastMutationAt = Date.now();
       let mutationCount = 0;
+      let timer = null;
       const observer = new MutationObserver(() => {
         lastMutationAt = Date.now();
         mutationCount += 1;
       });
+      const cleanup = () => {
+        clearTimeout(timer);
+        observer.disconnect();
+        activeCleanups.delete(onDisconnect);
+      };
+      const onDisconnect = () => { cleanup(); reject(new Error('dom.settle aborted: relay disconnected')); };
+      activeCleanups.add(onDisconnect);
       observer.observe(root, { childList: true, subtree: true, attributes: true, characterData: true });
       const check = () => {
         const now = Date.now();
         if (now - lastMutationAt >= quiet) {
-          observer.disconnect();
+          cleanup();
           resolve({ settled: true, mutationCount, waitedMs: now - start });
           return;
         }
         if (now - start >= limit) {
-          observer.disconnect();
+          cleanup();
           reject(new Error(`dom.settle timed out after ${limit}ms - DOM under '${selector || 'body'}' never went quiet for ${quiet}ms (last mutation ${now - lastMutationAt}ms ago, ${mutationCount} mutation(s) seen)`));
           return;
         }
-        setTimeout(check, 50);
+        timer = setTimeout(check, 50);
       };
       check();
     }),
@@ -1023,6 +1169,10 @@
       const neededStableReads = Math.max(2, Number(stableCount) || 3);
       let lastStableText;
       let stableReads = 0;
+      let timer = null;
+      const cleanup = () => { clearTimeout(timer); activeCleanups.delete(onDisconnect); };
+      const onDisconnect = () => { cleanup(); reject(new Error('dom.wait aborted: relay disconnected')); };
+      activeCleanups.add(onDisconnect);
       const check = () => {
         const el = document.querySelector(selector);
         if (stable) {
@@ -1034,24 +1184,28 @@
             stableReads = 1;
           }
           if (stableReads >= neededStableReads) {
+            cleanup();
             resolve({ found: !!el, stable: true, stableReads, waitedMs: Date.now() - start, outerHTML: el ? el.outerHTML.slice(0, 2000) : null });
             return;
           }
         } else if (changed) {
           const current = el ? (el.textContent ?? '') : null;
           if (current !== baseline) {
+            cleanup();
             resolve({ found: true, changed: true, waitedMs: Date.now() - start, outerHTML: el ? el.outerHTML.slice(0, 2000) : null });
             return;
           }
         } else if (el && (text === undefined || text === null || (el.textContent ?? '').includes(text))) {
+          cleanup();
           resolve({ found: true, waitedMs: Date.now() - start, outerHTML: el.outerHTML.slice(0, 2000) });
           return;
         }
         if (Date.now() - start >= limit) {
+          cleanup();
           reject(new Error(`dom.wait timed out after ${limit}ms waiting for '${selector}'${stable ? ` to read identical content on ${neededStableReads} consecutive polls (reached ${stableReads})` : changed ? ' to change from its baseline content' : text ? ` containing "${text}"` : ''}`));
           return;
         }
-        setTimeout(check, 150);
+        timer = setTimeout(check, 150);
       };
       check();
     }),
@@ -1081,10 +1235,13 @@
         });
       };
       const timer = setTimeout(() => { cleanup(); reject(new Error(`dom.pick timed out after ${limit}ms - no element clicked`)); }, limit);
+      const onDisconnect = () => { cleanup(); reject(new Error('dom.pick aborted: relay disconnected')); };
       function cleanup() {
         clearTimeout(timer);
         document.removeEventListener('click', onClick, true);
+        activeCleanups.delete(onDisconnect);
       }
+      activeCleanups.add(onDisconnect);
       document.addEventListener('click', onClick, true);
     }),
     // See "Screenshot helpers" above for the technique + its limitations.
@@ -1100,17 +1257,27 @@
     // exist) and only counts them; `nonEmpty` leaves out empty stores (`emptyStores` says how many).
     'idb.list': async ({ stores, nonEmpty } = {}, ctx) => {
       const db = await openDb();
-      const allNames = [...db.objectStoreNames];
-      const wanted = isFieldList(stores) ? stores.map(String) : null;
-      const names = wanted ? allNames.filter((n) => wanted.includes(n)) : allNames;
-      const missing = wanted ? wanted.filter((n) => !allNames.includes(n)) : [];
-      const tx = db.transaction(names, 'readonly');
-      const counts = Object.fromEntries(await Promise.all(names.map((name) => new Promise((resolve, reject) => {
-        const req = tx.objectStore(name).count();
-        req.onsuccess = () => resolve([name, req.result]);
-        req.onerror = () => reject(req.error);
-      }))));
-      db.close();
+      let allNames;
+      let wanted;
+      let names;
+      let missing;
+      let counts = {};
+      try {
+        allNames = [...db.objectStoreNames];
+        wanted = isFieldList(stores) ? stores.map(String) : null;
+        names = wanted ? allNames.filter((n) => wanted.includes(n)) : allNames;
+        missing = wanted ? wanted.filter((n) => !allNames.includes(n)) : [];
+        if (names.length) {
+          const tx = db.transaction(names, 'readonly');
+          counts = Object.fromEntries(await Promise.all(names.map((name) => new Promise((resolve, reject) => {
+            const req = tx.objectStore(name).count();
+            req.onsuccess = () => resolve([name, req.result]);
+            req.onerror = () => reject(req.error);
+          }))));
+        }
+      } finally {
+        db.close();
+      }
       const shown = nonEmpty ? names.filter((n) => counts[n] > 0) : names;
       const reply = {
         stores: shown,
@@ -1136,28 +1303,63 @@
     // complete one).
     'idb.dump': async ({ store, where, fields, limit, countOnly } = {}, ctx) => {
       const db = await openDb();
-      if (!db.objectStoreNames.contains(store)) {
-        db.close();
-        throw new Error(`no such store: ${store}`);
-      }
-      const { keyPath, rows: allRows } = await readStore(db, store);
-      db.close();
-      let rows = allRows;
-      if (where && typeof where === 'object') {
-        const entries = Object.entries(where);
-        rows = rows.filter((r) => entries.every(([k, v]) => JSON.stringify(r?.[k]) === JSON.stringify(v)));
-      }
-      const matchedCount = rows.length;
       const lim = Number.isFinite(limit) ? Number(limit) : undefined;
-      const truncated = lim !== undefined && matchedCount > lim;
-      if (truncated) rows = rows.slice(0, lim);
-      if (Array.isArray(fields) && fields.length) {
-        rows = rows.map((r) => Object.fromEntries(fields.filter((f) => r && Object.prototype.hasOwnProperty.call(r, f)).map((f) => [f, r[f]])));
+      const hasWhere = !!(where && typeof where === 'object');
+      const hasFields = Array.isArray(fields) && fields.length > 0;
+      const whereEntries = hasWhere ? Object.entries(where).map(([k, v]) => [k, JSON.stringify(v)]) : null;
+      let keyPath;
+      let totalCount = 0;
+      let matchedCount = 0;
+      let rows = [];
+      let sampleBytes = 0;
+      let sampleRows = 0;
+      try {
+        if (!db.objectStoreNames.contains(store)) throw new Error(`no such store: ${store}`);
+        if (!hasWhere && !hasFields && lim === undefined && !countOnly) {
+          const full = await readStore(db, store);
+          keyPath = full.keyPath;
+          rows = full.rows;
+          totalCount = rows.length;
+          matchedCount = rows.length;
+        } else {
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(store, 'readonly');
+            const os = tx.objectStore(store);
+            keyPath = os.keyPath;
+            const req = os.openCursor();
+            req.onsuccess = () => {
+              const cursor = req.result;
+              if (!cursor) { resolve(); return; }
+              const r = cursor.value;
+              totalCount += 1;
+              if (sampleRows < 25) {
+                try { sampleBytes += JSON.stringify(r).length + 1; sampleRows += 1; } catch { /* ignore */ }
+              }
+              const ok = !whereEntries || whereEntries.every(([k, vj]) => JSON.stringify(r?.[k]) === vj);
+              if (ok) {
+                matchedCount += 1;
+                if (!countOnly && (lim === undefined || rows.length < lim)) {
+                  rows.push(hasFields
+                    ? Object.fromEntries(fields.filter((f) => r && Object.prototype.hasOwnProperty.call(r, f)).map((f) => [f, r[f]]))
+                    : r);
+                }
+              }
+              cursor.continue();
+            };
+            req.onerror = () => reject(req.error);
+            tx.onabort = () => reject(tx.error || new Error('idb.dump transaction aborted'));
+          });
+        }
+      } finally {
+        db.close();
       }
-      if (countOnly) rows = []; // counts only: "did N rows land" without paying for the rows
-      if (where || fields || lim !== undefined || countOnly) noteAvoided(ctx, estimateBytes(allRows), JSON.stringify(rows).length);
+      const truncated = lim !== undefined && matchedCount > lim;
+      if (hasWhere || hasFields || lim !== undefined || countOnly) {
+        const estFullBytes = sampleRows ? Math.round((sampleBytes / sampleRows) * totalCount) + 2 : 2;
+        noteAvoided(ctx, estFullBytes, JSON.stringify(rows).length);
+      }
       return {
-        store, keyPath, totalCount: allRows.length, matchedCount, count: rows.length, rows,
+        store, keyPath, totalCount, matchedCount, count: rows.length, rows,
         ...(countOnly ? { countOnly: true } : {}),
         ...(where ? { where } : {}),
         ...(fields ? { fields } : {}),
@@ -1217,58 +1419,14 @@
     'idb.put': ({ store, row, dryRun } = {}) => new Promise((resolve, reject) => {
       openDb().then((db) => {
         if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        const tx = db.transaction(store, dryRun ? 'readonly' : 'readwrite');
-        const os = tx.objectStore(store);
-        const keyPath = os.keyPath;
-        if (dryRun) {
-          const autoIncrement = os.autoIncrement;
-          const problems = [];
-          if (!row || typeof row !== 'object' || Array.isArray(row)) problems.push('row must be a plain JSON object');
-          if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row) && !autoIncrement) {
-            problems.push(`row is missing required keyPath field "${keyPath}" and the store is not autoIncrement`);
-          }
-          if (Array.isArray(keyPath)) {
-            const missing = keyPath.filter((k) => !row || !(k in row));
-            if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
-          }
-          db.close();
-          resolve({ dryRun: true, store, keyPath, autoIncrement, valid: problems.length === 0, problems });
-          return;
-        }
-        const req = os.put(row);
-        req.onsuccess = () => {
-          db.close();
-          const key = req.result;
-          let storedRow = row;
-          if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row)) {
-            storedRow = { ...row, [keyPath]: key };
-          }
-          resolve({ stored: true, key, row: storedRow });
-        };
-        req.onerror = () => { db.close(); reject(req.error); };
-      }, reject);
-    }),
-    // Batch write, ONE transaction - real value over a loop of separate
-    // idb.put dispatches (each its own shell-quoted JSON arg, confirmed a
-    // real time-sink seeding a handful of fixture rows by hand). A single
-    // bad row's onerror calls preventDefault() so it does NOT abort the
-    // whole transaction (IndexedDB's default) - failed rows are reported
-    // individually (mirrors idb.deleteMany's deletedKeys/failedKeys shape)
-    // instead of an all-or-nothing batch.
-    'idb.putMany': ({ store, rows, dryRun } = {}) => new Promise((resolve, reject) => {
-      if (!Array.isArray(rows) || !rows.length) { reject(new Error('idb.putMany requires a non-empty "rows" array')); return; }
-      openDb().then((db) => {
-        if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        // dryRun mirrors idb.put's own dryRun shape (same per-row keyPath/
-        // autoIncrement checks, one readonly transaction, zero .put() calls)
-        // - bulk-seeding was the one command that had NO way to validate
-        // rows before writing them, even after idb.put got --dry-run.
-        if (dryRun) {
-          const tx = db.transaction(store, 'readonly');
+        let settled = false;
+        const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
+        try {
+          const tx = db.transaction(store, dryRun ? 'readonly' : 'readwrite');
           const os = tx.objectStore(store);
           const keyPath = os.keyPath;
-          const autoIncrement = os.autoIncrement;
-          const results = rows.map((row, index) => {
+          if (dryRun) {
+            const autoIncrement = os.autoIncrement;
             const problems = [];
             if (!row || typeof row !== 'object' || Array.isArray(row)) problems.push('row must be a plain JSON object');
             if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row) && !autoIncrement) {
@@ -1278,128 +1436,221 @@
               const missing = keyPath.filter((k) => !row || !(k in row));
               if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
             }
-            return { index, valid: problems.length === 0, problems };
-          });
-          db.close();
-          resolve({ dryRun: true, store, keyPath, autoIncrement, validCount: results.filter((r) => r.valid).length, invalidCount: results.filter((r) => !r.valid).length, results });
-          return;
-        }
-        const tx = db.transaction(store, 'readwrite');
-        const os = tx.objectStore(store);
-        const keyPath = os.keyPath;
-        const stored = [];
-        const failed = [];
-        tx.oncomplete = () => { db.close(); resolve({ store, keyPath, putCount: stored.length, failedCount: failed.length, rows: stored, failed }); };
-        tx.onerror = () => { db.close(); reject(tx.error); };
-        rows.forEach((row, index) => {
+            done(resolve, { dryRun: true, store, keyPath, autoIncrement, valid: problems.length === 0, problems });
+            return;
+          }
+          let key;
+          let storedRow = row;
           const req = os.put(row);
           req.onsuccess = () => {
-            const key = req.result;
-            let storedRow = row;
+            key = req.result;
             if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row)) {
               storedRow = { ...row, [keyPath]: key };
             }
-            stored.push(storedRow);
           };
-          req.onerror = (event) => {
-            failed.push({ index, row, error: req.error?.message || String(req.error) });
-            event.preventDefault();
-          };
-        });
+          req.onerror = () => done(reject, req.error);
+          tx.oncomplete = () => done(resolve, { stored: true, key, row: storedRow });
+          tx.onerror = () => done(reject, tx.error || new Error('idb.put transaction failed'));
+          tx.onabort = () => done(reject, tx.error || new Error('idb.put transaction aborted'));
+        } catch (err) {
+          done(reject, err);
+        }
       }, reject);
     }),
-    // Merge-then-put: reads the existing row by key, shallow-merges `patch`
-    // onto it, writes the merged row back - replaces the re-type-the-whole-
-    // row dance idb.put's real REPLACE semantics forced for every small
-    // mutation (confirmed real friction: maturing an execution window or
-    // flipping an outcome_status meant copy-pasting a prior `idb get`'s
-    // full JSON back into `idb put` just to change 2-3 fields, with a real
-    // risk of silently dropping an untouched field along the way). Requires
-    // an EXISTING row at `key` - unlike idb.put (insert-or-replace), a
-    // patch with nothing to merge onto is almost certainly the wrong store/
-    // key, not an intentional sparse insert, so it errors rather than
-    // silently creating a partial row.
+    'idb.putMany': ({ store, rows, dryRun } = {}) => new Promise((resolve, reject) => {
+      if (!Array.isArray(rows) || !rows.length) { reject(new Error('idb.putMany requires a non-empty "rows" array')); return; }
+      openDb().then((db) => {
+        if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
+        let settled = false;
+        const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
+        try {
+          if (dryRun) {
+            const tx = db.transaction(store, 'readonly');
+            const os = tx.objectStore(store);
+            const keyPath = os.keyPath;
+            const autoIncrement = os.autoIncrement;
+            const results = rows.map((row, index) => {
+              const problems = [];
+              if (!row || typeof row !== 'object' || Array.isArray(row)) problems.push('row must be a plain JSON object');
+              if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row) && !autoIncrement) {
+                problems.push(`row is missing required keyPath field "${keyPath}" and the store is not autoIncrement`);
+              }
+              if (Array.isArray(keyPath)) {
+                const missing = keyPath.filter((k) => !row || !(k in row));
+                if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
+              }
+              return { index, valid: problems.length === 0, problems };
+            });
+            done(resolve, { dryRun: true, store, keyPath, autoIncrement, validCount: results.filter((r) => r.valid).length, invalidCount: results.filter((r) => !r.valid).length, results });
+            return;
+          }
+          const tx = db.transaction(store, 'readwrite');
+          const os = tx.objectStore(store);
+          const keyPath = os.keyPath;
+          const stored = [];
+          const failed = [];
+          tx.oncomplete = () => done(resolve, { store, keyPath, putCount: stored.length, failedCount: failed.length, rows: stored, failed });
+          tx.onerror = () => done(reject, tx.error || new Error('idb.putMany transaction failed'));
+          tx.onabort = () => done(reject, tx.error || new Error('idb.putMany transaction aborted'));
+          rows.forEach((row, index) => {
+            try {
+              const req = os.put(row);
+              req.onsuccess = () => {
+                const key = req.result;
+                let storedRow = row;
+                if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row)) {
+                  storedRow = { ...row, [keyPath]: key };
+                }
+                stored.push(storedRow);
+              };
+              req.onerror = (event) => {
+                failed.push({ index, row, error: req.error?.message || String(req.error) });
+                event.preventDefault();
+              };
+            } catch (err) {
+              failed.push({ index, row, error: err?.message || String(err) });
+            }
+          });
+        } catch (err) {
+          done(reject, err);
+        }
+      }, reject);
+    }),
     'idb.patch': ({ store, key, patch }) => new Promise((resolve, reject) => {
       if (!patch || typeof patch !== 'object' || Array.isArray(patch)) { reject(new Error('idb.patch requires a "patch" object of fields to merge')); return; }
       openDb().then((db) => {
         if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        const tx = db.transaction(store, 'readwrite');
-        const os = tx.objectStore(store);
-        const getReq = os.get(key);
-        getReq.onsuccess = () => {
-          const existing = getReq.result;
-          if (existing === undefined) { db.close(); reject(new Error(`idb.patch found no existing row in '${store}' for key ${JSON.stringify(key)} - use "idb put" to insert a new row instead`)); return; }
-          const merged = { ...existing, ...patch };
-          const putReq = os.put(merged);
-          putReq.onsuccess = () => { db.close(); resolve({ store, key, patched: true, before: existing, after: merged, row: merged }); };
-          putReq.onerror = () => { db.close(); reject(putReq.error); };
-        };
-        getReq.onerror = () => { db.close(); reject(getReq.error); };
+        let settled = false;
+        const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
+        try {
+          const tx = db.transaction(store, 'readwrite');
+          const os = tx.objectStore(store);
+          let existing;
+          let merged;
+          const getReq = os.get(key);
+          getReq.onsuccess = () => {
+            existing = getReq.result;
+            if (existing === undefined) { done(reject, new Error(`idb.patch found no existing row in '${store}' for key ${JSON.stringify(key)} - use "idb put" to insert a new row instead`)); return; }
+            merged = { ...existing, ...patch };
+            try {
+              const putReq = os.put(merged);
+              putReq.onerror = () => done(reject, putReq.error);
+            } catch (err) {
+              done(reject, err);
+            }
+          };
+          getReq.onerror = () => done(reject, getReq.error);
+          tx.oncomplete = () => done(resolve, { store, key, patched: true, before: existing, after: merged, row: merged });
+          tx.onerror = () => done(reject, tx.error || new Error('idb.patch transaction failed'));
+          tx.onabort = () => done(reject, tx.error || new Error('idb.patch transaction aborted'));
+        } catch (err) {
+          done(reject, err);
+        }
       }, reject);
     }),
     'idb.delete': ({ store, key }) => new Promise((resolve, reject) => {
       openDb().then((db) => {
         if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        const tx = db.transaction(store, 'readwrite');
-        const req = tx.objectStore(store).delete(key);
-        req.onsuccess = () => { db.close(); resolve({ deleted: true }); };
-        req.onerror = () => { db.close(); reject(req.error); };
+        let settled = false;
+        const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
+        try {
+          const tx = db.transaction(store, 'readwrite');
+          const req = tx.objectStore(store).delete(key);
+          req.onerror = () => done(reject, req.error);
+          tx.oncomplete = () => done(resolve, { deleted: true });
+          tx.onerror = () => done(reject, tx.error || new Error('idb.delete transaction failed'));
+          tx.onabort = () => done(reject, tx.error || new Error('idb.delete transaction aborted'));
+        } catch (err) {
+          done(reject, err);
+        }
       }, reject);
     }),
-    // Bulk delete, one transaction - replaces a shell loop of individual
-    // idb.delete calls (confirmed tedious cleaning up 12 rows by hand in a
-    // real session).
     'idb.deleteMany': ({ store, keys }) => new Promise((resolve, reject) => {
       openDb().then((db) => {
         if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        const tx = db.transaction(store, 'readwrite');
-        const os = tx.objectStore(store);
-        // deletedKeys/failedKeys (not just counts) so a caller can confirm
-        // exactly which rows went away without a follow-up idb.dump/
-        // snapshot just to double-check the delete actually happened.
-        const deletedKeys = [];
-        const failedKeys = [];
-        tx.oncomplete = () => { db.close(); resolve({ deleted: deletedKeys.length, failed: failedKeys.length, deletedKeys, failedKeys }); };
-        tx.onerror = () => { db.close(); reject(tx.error); };
-        for (const key of keys || []) {
-          const req = os.delete(key);
-          req.onsuccess = () => { deletedKeys.push(key); };
-          req.onerror = () => { failedKeys.push(key); };
+        let settled = false;
+        const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
+        try {
+          const tx = db.transaction(store, 'readwrite');
+          const os = tx.objectStore(store);
+          const deletedKeys = [];
+          const failedKeys = [];
+          tx.oncomplete = () => done(resolve, { deleted: deletedKeys.length, failed: failedKeys.length, deletedKeys, failedKeys });
+          tx.onerror = () => done(reject, tx.error || new Error('idb.deleteMany transaction failed'));
+          tx.onabort = () => done(reject, tx.error || new Error('idb.deleteMany transaction aborted'));
+          for (const key of keys || []) {
+            try {
+              const req = os.delete(key);
+              req.onsuccess = () => { deletedKeys.push(key); };
+              req.onerror = (event) => { failedKeys.push(key); event.preventDefault(); };
+            } catch {
+              failedKeys.push(key);
+            }
+          }
+        } catch (err) {
+          done(reject, err);
         }
       }, reject);
     }),
     'idb.clear': ({ store }) => new Promise((resolve, reject) => {
       openDb().then((db) => {
         if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        const tx = db.transaction(store, 'readwrite');
-        const req = tx.objectStore(store).clear();
-        req.onsuccess = () => { db.close(); resolve({ cleared: true }); };
-        req.onerror = () => { db.close(); reject(req.error); };
+        let settled = false;
+        const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
+        try {
+          const tx = db.transaction(store, 'readwrite');
+          const req = tx.objectStore(store).clear();
+          req.onerror = () => done(reject, req.error);
+          tx.oncomplete = () => done(resolve, { cleared: true });
+          tx.onerror = () => done(reject, tx.error || new Error('idb.clear transaction failed'));
+          tx.onabort = () => done(reject, tx.error || new Error('idb.clear transaction aborted'));
+        } catch (err) {
+          done(reject, err);
+        }
       }, reject);
     }),
-    // Polls a store's row count - pairs with idb.wait to avoid hand-rolled
-    // bash polling loops after a write that finishes asynchronously
-    // (e.g. an AI-review round writing to cfi_cognitive_runs).
     'idb.wait': ({ store, countGte, timeoutMs }) => new Promise((resolve, reject) => {
       const limit = Number(timeoutMs) || 10000;
       const threshold = Number(countGte);
       const start = Date.now();
+      let timer = null;
+      let stopped = false;
+      const cleanup = () => { stopped = true; clearTimeout(timer); activeCleanups.delete(onDisconnect); };
+      const onDisconnect = () => { cleanup(); reject(new Error('idb.wait aborted: relay disconnected')); };
+      activeCleanups.add(onDisconnect);
       const check = async () => {
-        const db = await openDb();
-        if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        const { rows } = await readStore(db, store);
-        db.close();
-        if (rows.length >= threshold) {
-          resolve({ found: true, count: rows.length, waitedMs: Date.now() - start });
+        if (stopped) return;
+        let db;
+        let count;
+        try {
+          db = await openDb();
+          if (!db.objectStoreNames.contains(store)) throw new Error(`no such store: ${store}`);
+          count = await new Promise((res, rej) => {
+            const req = db.transaction(store, 'readonly').objectStore(store).count();
+            req.onsuccess = () => res(req.result);
+            req.onerror = () => rej(req.error);
+          });
+        } catch (err) {
+          cleanup();
+          reject(err);
+          return;
+        } finally {
+          if (db) try { db.close(); } catch { /* ignore */ }
+        }
+        if (stopped) return;
+        if (count >= threshold) {
+          cleanup();
+          resolve({ found: true, count, waitedMs: Date.now() - start });
           return;
         }
         if (Date.now() - start >= limit) {
-          reject(new Error(`idb.wait timed out after ${limit}ms waiting for '${store}' count >= ${threshold} (last seen: ${rows.length})`));
+          cleanup();
+          reject(new Error(`idb.wait timed out after ${limit}ms waiting for '${store}' count >= ${threshold} (last seen: ${count})`));
           return;
         }
-        setTimeout(check, 200);
+        timer = setTimeout(() => { check().catch((err) => { cleanup(); reject(err); }); }, 200);
       };
-      check();
+      check().catch((err) => { cleanup(); reject(err); });
     }),
     'dom.rect': ({ selector }) => {
       const el = document.querySelector(selector);
@@ -1479,8 +1730,13 @@
       }
       const limit = Number(maxDepth) || 20;
       const chain = [];
+      const seen = new Set();
+      let steps = 0;
       let fiber = hostFiber.return;
-      while (fiber && chain.length < limit) {
+      while (fiber && chain.length < limit && steps < MAX_FIBER_STEPS) {
+        if (seen.has(fiber)) break;
+        seen.add(fiber);
+        steps += 1;
         if (isComponentType(fiber.type)) {
           chain.push({ componentName: componentDisplayName(fiber), isClassComponent: isClassFiber(fiber), key: fiber.key });
         }
@@ -1522,9 +1778,11 @@
       const start = Date.now();
       let settled = false;
       let blocked = false;
+      let timer = null;
       const finish = (result) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         resolve({ blocked, waitedMs: Date.now() - start, ...result });
       };
       let req;
@@ -1536,8 +1794,6 @@
       }
       req.onblocked = () => { blocked = true; };
       req.onupgradeneeded = () => {
-        // Never actually run the app's own migration logic here - abort the
-        // versionchange transaction immediately, this call is a probe only.
         try { req.transaction.abort(); } catch { /* already aborting */ }
       };
       req.onsuccess = () => {
@@ -1546,17 +1802,10 @@
         finish({ opened: true, note: blocked ? 'was blocked but opened during the probe window (the blocking tab closed just in time)' : 'opened immediately - no other connection is holding an older version' });
       };
       req.onerror = () => {
-        // Expected path when onupgradeneeded aborts the transaction (an
-        // AbortError, not a real failure) - the probe still answers the
-        // question either way.
         finish({ opened: false, note: blocked ? 'blocked by another connection (see blocked:true) - the probe request is still pending in the background and will resolve on its own once that connection closes, but this reply does not wait for it' : 'probe transaction aborted as designed - not blocked' });
       };
-      // Own short deadline, independent of the open() request's own
-      // eventual settlement - a real blockage can last as long as the
-      // blocking tab stays open, and this call must not hang that long
-      // just to answer "is it blocked right now".
-      setTimeout(() => {
-        if (blocked) finish({ opened: false, note: 'still blocked after the probe window - another connection (likely another open tab) is holding an older version; close it, then "page reload"' });
+      timer = setTimeout(() => {
+        finish({ opened: false, note: blocked ? 'still blocked after the probe window - another connection (likely another open tab) is holding an older version; close it, then "page reload"' : 'probe did not settle within 1500ms' });
       }, 1500);
     }),
     // Attach-and-wait for a specific in-flight/about-to-fire request,
@@ -1578,14 +1827,19 @@
       const findMatch = () => netLog.find((e) => e.url && e.url.includes(urlPattern) && Date.parse(e.endedAt) >= cutoff);
       const already = findMatch();
       if (already) { resolve({ found: true, entry: already, waitedMs: 0 }); return; }
+      let timer = null;
+      const cleanup = () => { clearTimeout(timer); activeCleanups.delete(onDisconnect); };
+      const onDisconnect = () => { cleanup(); reject(new Error('net.wait aborted: relay disconnected')); };
+      activeCleanups.add(onDisconnect);
       const check = () => {
         const hit = findMatch();
-        if (hit) { resolve({ found: true, entry: hit, waitedMs: Date.now() - start }); return; }
+        if (hit) { cleanup(); resolve({ found: true, entry: hit, waitedMs: Date.now() - start }); return; }
         if (Date.now() - start >= limit) {
+          cleanup();
           reject(new Error(`net.wait timed out after ${limit}ms waiting for a request whose URL contains "${urlPattern}"`));
           return;
         }
-        setTimeout(check, 200);
+        timer = setTimeout(check, 200);
       };
       check();
     }),
@@ -1665,14 +1919,19 @@
       const findMatch = () => consoleLog.find((e) => e.message && e.message.includes(substr) && Date.parse(e.at) >= cutoff);
       const already = findMatch();
       if (already) { resolve({ found: true, entry: already, waitedMs: 0 }); return; }
+      let timer = null;
+      const cleanup = () => { clearTimeout(timer); activeCleanups.delete(onDisconnect); };
+      const onDisconnect = () => { cleanup(); reject(new Error('console.wait aborted: relay disconnected')); };
+      activeCleanups.add(onDisconnect);
       const check = () => {
         const hit = findMatch();
-        if (hit) { resolve({ found: true, entry: hit, waitedMs: Date.now() - start }); return; }
+        if (hit) { cleanup(); resolve({ found: true, entry: hit, waitedMs: Date.now() - start }); return; }
         if (Date.now() - start >= limit) {
+          cleanup();
           reject(new Error(`console.wait timed out after ${limit}ms waiting for a console entry containing "${substr}"`));
           return;
         }
-        setTimeout(check, 150);
+        timer = setTimeout(check, 150);
       };
       check();
     }),
@@ -1737,14 +1996,18 @@
         if (f === 'html') return [f, el.innerHTML];
         return [f, el.getAttribute(f)];
       }));
-      const allRows = [...document.querySelectorAll(selector)].map(extractOne);
+      const matched = document.querySelectorAll(selector);
       const MAX_ROWS = 50;
-      const capped = allRows.length > MAX_ROWS;
-      const rows = capped ? allRows.slice(0, MAX_ROWS) : allRows;
-      const result = { count: allRows.length, fields: fieldList, rows };
+      const capped = matched.length > MAX_ROWS;
+      const rows = [];
+      const take = Math.min(matched.length, MAX_ROWS);
+      for (let i = 0; i < take; i += 1) rows.push(extractOne(matched[i]));
+      const result = { count: matched.length, fields: fieldList, rows };
       if (capped) {
         result.truncated = true;
-        noteAvoided(ctx, JSON.stringify(allRows).length, JSON.stringify(rows).length);
+        const keptBytes = JSON.stringify(rows).length;
+        const estFullBytes = Math.round((keptBytes / rows.length) * matched.length);
+        noteAvoided(ctx, estFullBytes, keptBytes);
       }
       return result;
     },
@@ -1880,8 +2143,10 @@
         )), limit);
       });
       let result;
+      const runPromise = Promise.resolve().then(() => fn());
+      runPromise.catch(() => {}); // prevent unhandledrejection if timeout wins first
       try {
-        result = await Promise.race([fn(), timeout]);
+        result = await Promise.race([runPromise, timeout]);
       } finally {
         clearTimeout(timer);
       }
@@ -1931,15 +2196,24 @@
   window.__webscoutDebug = { get state() { return handlers['debug.state'](); } };
 
   let reconnectDelayMs = 500;
+  let reconnectTimer = null;
   const MAX_RECONNECT_DELAY_MS = 8000;
+  const activeCleanups = new Set();
+
+  function safeSend(socket, obj) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    try { socket.send(JSON.stringify(obj)); } catch { /* socket closed mid-command */ }
+  }
 
   function connect() {
-    ws = new WebSocket(RELAY_URL);
-    ws.addEventListener('open', () => {
+    reconnectTimer = null;
+    const socket = new WebSocket(RELAY_URL);
+    ws = socket;
+    socket.addEventListener('open', () => {
       console.info('[web-scout] connected to relay at', RELAY_URL);
       reconnectDelayMs = 500;
     });
-    ws.addEventListener('message', async (event) => {
+    socket.addEventListener('message', async (event) => {
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -1949,24 +2223,30 @@
       if (msg.kind !== 'command') return;
       const handler = handlers[msg.type];
       if (!handler) {
-        ws.send(JSON.stringify({ kind: 'reply', id: msg.id, ok: false, error: `unknown command: ${msg.type}` }));
+        safeSend(socket, { kind: 'reply', id: msg.id, ok: false, error: `unknown command: ${msg.type}` });
         return;
       }
       const epochBefore = pageEpoch;
       const ctx = { avoidedBytes: 0 };
       try {
         const result = await handler(msg.params || {}, ctx);
-        ws.send(JSON.stringify({ kind: 'reply', id: msg.id, ok: true, result, epoch: epochBefore, path: location.pathname, ...(ctx.avoidedBytes > 0 ? { avoided: ctx.avoidedBytes } : {}), ...(ctx.outlineOldBytes !== undefined ? { outlineOld: ctx.outlineOldBytes } : {}) }));
+        safeSend(socket, { kind: 'reply', id: msg.id, ok: true, result, epoch: epochBefore, path: location.pathname, ...(ctx.avoidedBytes > 0 ? { avoided: ctx.avoidedBytes } : {}), ...(ctx.outlineOldBytes !== undefined ? { outlineOld: ctx.outlineOldBytes } : {}) });
       } catch (err) {
-        ws.send(JSON.stringify({ kind: 'reply', id: msg.id, ok: false, error: err?.message || String(err), path: location.pathname }));
+        safeSend(socket, { kind: 'reply', id: msg.id, ok: false, error: err?.message || String(err), path: location.pathname });
       }
     });
-    ws.addEventListener('close', scheduleReconnect);
-    ws.addEventListener('error', () => ws.close());
+    socket.addEventListener('close', () => {
+      for (const fn of [...activeCleanups]) { try { fn(); } catch { /* ignore */ } }
+      activeCleanups.clear();
+      if (ws === socket) scheduleReconnect();
+    });
+    socket.addEventListener('error', () => { try { socket.close(); } catch { /* ignore */ } });
   }
 
   function scheduleReconnect() {
-    setTimeout(connect, reconnectDelayMs);
+    if (reconnectTimer !== null) return;
+    const jitter = Math.round(reconnectDelayMs * (0.85 + Math.random() * 0.3));
+    reconnectTimer = setTimeout(connect, jitter);
     reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
   }
 

@@ -12,7 +12,7 @@
 const quote = (v) => `"${String(v).replace(/(["\\])/g, '\\$1')}"`;
 const enc = encodeURIComponent;
 
-export const NOTICE_KINDS = ['selector-risk', 'macro-match', 'friction-broadcast', 'recovered', 'nudge', 'regression', 'error', 'review-due'];
+export const NOTICE_KINDS = ['selector-risk', 'macro-match', 'friction-broadcast', 'recovered', 'nudge', 'regression', 'error', 'review-due', 'token-budget', 'read-hint'];
 
 // ---- the commands a notice can point at ----
 
@@ -194,6 +194,9 @@ export function errorNotice({ status = 500, message = '' } = {}) {
   if (/^no active session|no session specified and no active session/.test(text)) return make('no-session', [sessionStart()]);
   if (/no web-scout agent named/.test(text)) return make('no-agent', [listCommand('see agents', 'agents', 'webscout_meta', 'agents', 'GET /agents'), listCommand('relay status', 'status', 'webscout_meta', 'status', 'GET /health')]);
   if (/was pinned to .* at "session start"/.test(text)) return make('origin-moved', [sessionStart(), listCommand('current session', 'session current', 'webscout_session', 'current', 'GET /sessions')]);
+  if (status === 403 && /non-local origin|allow-remote|allowRemote/i.test(text)) return make('non-local-origin', [{ label: 'start remote-allowed session', cli: 'session start "<goal>" --allow-remote', mcp: { tool: 'webscout_session', action: 'start', params: { goal: '<goal>', allowRemote: true } }, http: 'POST /sessions', body: { goal: '<goal>', allowRemote: true } }]);
+  if (status === 409 && /WEBSCOUT_RISKY_BLOCK|ackRisk|ack-risk/i.test(text)) return make('risky-blocked', [listCommand('inspect friction targets', 'friction targets', 'webscout_meta', 'friction', 'GET /friction/targets'), listCommand('see snoozes', 'friction snoozes', 'webscout_meta', 'friction', 'GET /friction/snoozes')]);
+  if (status === 403 && /self-repair is disabled|repair enable/i.test(text)) return make('repair-disabled', [{ label: 'enable self-repair', cli: 'repair enable', mcp: { tool: 'webscout_repair', action: 'enable', params: {} }, http: 'POST /repair/enable', body: {} }]);
   if (/cross-context replay guard/.test(text)) return make('cross-context', [listCommand('see macros', 'macro list', 'webscout_macro', 'list', 'GET /macros'), listCommand('current session', 'session current', 'webscout_session', 'current', 'GET /sessions')]);
   if (status === 404 && /^no such session/.test(text)) return make('no-such-session', [listCommand('list sessions', 'session list', 'webscout_session', 'list', 'GET /sessions')]);
   if (status === 404 && /^no such macro/.test(text)) return make('no-such-macro', [listCommand('list macros', 'macro list', 'webscout_macro', 'list', 'GET /macros')]);

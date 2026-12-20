@@ -370,28 +370,36 @@ export function viewFrictionTargets(entries, { q = '', sort = 'cost', limit = 0 
 // resolutions: rows of friction_resolutions ({ key, type, selector, resolved_at, note }). actions: chronological.
 // A relapse is a target (or a whole command type) that has failed again AFTER it was declared fixed. This is
 // what "mark fixed" promised to keep visible ("a relapse shows from zero") and nothing yet reported.
-export function buildRelapses(resolutions, actions) {
+export function buildRelapses(resolutions, actions, { verityRuns = [] } = {}) {
   const cutoffs = new Map();
-  for (const r of resolutions ?? []) if (r?.key && r.resolved_at && !/^(macro|verity)::/.test(r.key)) cutoffs.set(r.key, r);
+  for (const r of resolutions ?? []) if (r?.key && r.resolved_at) cutoffs.set(r.key, r);
   if (!cutoffs.size) return [];
-  const since = new Map(); // key -> { count, lastFailedAt, lastError, sessions:Set }
-  const note = (key, a) => {
+  const since = new Map(); // key -> { count, firstFailedAt, lastFailedAt, lastError, sessions:Set }
+  const noteEvent = (key, ts, sessionId, errorText) => {
     const r = cutoffs.get(key);
-    if (!r || !a.started_at || a.started_at <= r.resolved_at) return;
+    if (!r || !ts || ts <= r.resolved_at) return;
     const e = since.get(key) ?? { count: 0, firstFailedAt: null, lastFailedAt: null, lastError: null, sessions: new Set() };
     e.count += 1;
-    if (!e.firstFailedAt || a.started_at < e.firstFailedAt) e.firstFailedAt = a.started_at;
-    e.sessions.add(a.session_id);
-    if (!e.lastFailedAt || a.started_at >= e.lastFailedAt) { e.lastFailedAt = a.started_at; e.lastError = a.error ? String(a.error).slice(0, 200) : null; }
+    if (!e.firstFailedAt || ts < e.firstFailedAt) e.firstFailedAt = ts;
+    if (sessionId !== undefined && sessionId !== null) e.sessions.add(sessionId);
+    if (!e.lastFailedAt || ts >= e.lastFailedAt) { e.lastFailedAt = ts; e.lastError = errorText ? String(errorText).slice(0, 200) : null; }
     since.set(key, e);
   };
+  const note = (key, a) => noteEvent(key, a.started_at, a.session_id, a.error);
   for (const a of actions ?? []) {
     if (a.ok) continue;
     note(scopeKey('type', a.type), a);
+    if (a.params?.macroId !== undefined && a.params?.macroId !== null) {
+      note(`macro::${a.params.macroId}`, a);
+    }
     for (const x of expandDragTargets(a)) {
       const key = frictionKeyFor(x.type, x.params, x.origin);
       if (key) note(key, a);
     }
+  }
+  for (const v of verityRuns ?? []) {
+    if (v?.passed || !v?.label) continue;
+    noteEvent(`verity::${v.label}`, v.imported_at ?? v.created_at, v.session_id, `verity run "${v.label}" failed (${v.fail_count ?? 1} step(s))`);
   }
   return [...since.entries()].map(([key, e]) => {
     const r = cutoffs.get(key);
@@ -925,7 +933,8 @@ function suggestRemediation(selectors, errorClass, entries) {
   if (best && best.worked >= 2) {
     const r = best.recovery;
     const what = r.kind === 'alt-selector' ? `use "${r.selector}" (${r.type}) instead` : `${r.type}${r.selector ? ` on "${r.selector}"` : ''} first`;
-    return { text: `${what} - it worked ${best.worked} of ${best.of} times after this failure`, from: 'recovery' };
+    const retry = r.selector ? { type: r.type, params: { selector: r.selector } } : null;
+    return { text: `${what} - it worked ${best.worked} of ${best.of} times after this failure`, from: 'recovery', ...(retry ? { retry } : {}) };
   }
   return CLASS_ADVICE[errorClass] ? { text: CLASS_ADVICE[errorClass].replace(/\.$/, ''), from: 'advice' } : null;
 }
@@ -962,7 +971,7 @@ export function buildKnownIssueCandidates(actions, { matchKnownIssues = () => []
       const suggestion = suggestRemediation(topSelectors, errorClass, frictionEntries);
       return {
         errorClass,
-        ...(suggestion ? { suggestedRemediation: suggestion.text, suggestedFrom: suggestion.from } : {}),
+        ...(suggestion ? { suggestedRemediation: suggestion.text, suggestedFrom: suggestion.from, ...(suggestion.retry ? { suggestedRetry: suggestion.retry } : {}) } : {}),
         sample: g.sample.slice(0, 200),
         count: g.count,
         sessionCount: g.sessionIds.size,

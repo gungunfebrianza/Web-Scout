@@ -33,8 +33,10 @@ function parseSpec(spec, term) {
     const bucket = SIGN[sign];
     if (atLeast) {
       if (bucket !== 'added') throw new Error(`"${term}": "at least" (trailing +) is only supported for added rows, e.g. notes:+1+`);
+      if (out.addedGte !== undefined) throw new Error(`"${term}": duplicate addedGte clause`);
       out.addedGte = Number(n);
     } else {
+      if (out[bucket] !== undefined) throw new Error(`"${term}": duplicate ${bucket} clause`);
       out[bucket] = Number(n);
     }
     i = CLAUSE.lastIndex;
@@ -63,12 +65,23 @@ export function parseExpect(input) {
   else if (typeof input === 'object') list = [input];
   else throw new Error('expect must be a string, an object or an array');
 
+  const seenStores = new Set();
   return list.map((e) => {
     if (!e || typeof e.store !== 'string' || !e.store) throw new Error('every expectation needs a "store"');
+    if (seenStores.has(e.store)) throw new Error(`duplicate expectation for store "${e.store}" - combine clauses into one entry`);
+    seenStores.add(e.store);
     const known = ['store', 'added', 'addedGte', 'addedLte', 'removed', 'changed', 'unchanged'];
     const stray = Object.keys(e).filter((k) => !known.includes(k));
     if (stray.length) throw new Error(`expectation for "${e.store}" has unknown key(s) ${stray.join(', ')} (valid: ${known.slice(1).join(', ')})`);
-    const constrained = known.slice(1).some((k) => e[k] !== undefined);
+    for (const nk of ['added', 'addedGte', 'addedLte', 'removed', 'changed']) {
+      if (e[nk] !== undefined && (typeof e[nk] !== 'number' || !Number.isFinite(e[nk]) || e[nk] < 0)) {
+        throw new Error(`expectation for "${e.store}": "${nk}" must be a non-negative finite number`);
+      }
+    }
+    if (e.unchanged !== undefined && typeof e.unchanged !== 'boolean') {
+      throw new Error(`expectation for "${e.store}": "unchanged" must be a boolean`);
+    }
+    const constrained = ['added', 'addedGte', 'addedLte', 'removed', 'changed'].some((k) => e[k] !== undefined) || e.unchanged === true;
     if (!constrained) throw new Error(`expectation for "${e.store}" constrains nothing`);
     return e;
   });
@@ -121,7 +134,10 @@ const clip = (v, n = 60) => {
 
 export function briefRow(row) {
   if (!row || typeof row !== 'object') return clip(row);
-  return Object.fromEntries(Object.entries(row).slice(0, 12).map(([k, v]) => [k, clip(v)]));
+  const entries = Object.entries(row);
+  const out = Object.fromEntries(entries.slice(0, 12).map(([k, v]) => [k, clip(v)]));
+  if (entries.length > 12) out.__truncatedKeys = entries.length - 12;
+  return out;
 }
 
 // A changed row as the fields that differ: {key, fields: {f: [before, after]}}.
@@ -181,4 +197,43 @@ export function buildVerifyReport({ baselineId, afterId, diffId, summary, diff, 
   if (Object.keys(sampled).length) report.samples = sampled;
   if (!passed) report.hint = `the full diff is saved (GET /state/diffs/${diffId}); pass --samples N for more rows per store, --verbose for every changed store`;
   return report;
+}
+
+// Converts a persisted diff's summary (+ optional full diff) into ready-to-paste
+// `idb verify --expect "..."` / `crv run --expect "..."` syntax and `session assert` checks.
+export function diffToExpect(summary, diff = null, { stores = null } = {}) {
+  const terms = [];
+  const jsonExpect = [];
+  const assertChecks = [];
+  const storeNames = stores?.length ? stores : Object.keys(summary ?? {});
+  for (const store of storeNames) {
+    const s = summary?.[store];
+    if (!s || (!s.added && !s.removed && !s.changed)) {
+      terms.push(`${store}:same`);
+      jsonExpect.push({ store, unchanged: true });
+      continue;
+    }
+    const clauses = [];
+    const obj = { store };
+    if (s.added) { clauses.push(`+${s.added}`); obj.added = s.added; }
+    if (s.removed) { clauses.push(`-${s.removed}`); obj.removed = s.removed; }
+    if (s.changed) { clauses.push(`~${s.changed}`); obj.changed = s.changed; }
+    terms.push(`${store}:${clauses.join('')}`);
+    jsonExpect.push(obj);
+    const addedRows = diff?.[store]?.added;
+    if (Array.isArray(addedRows) && addedRows.length > 0 && addedRows[0] && typeof addedRows[0] === 'object') {
+      const sample = addedRows[0];
+      const kp = typeof diff[store].keyPath === 'string' ? diff[store].keyPath : 'id';
+      if (sample[kp] !== undefined) {
+        assertChecks.push({ store, where: { [kp]: sample[kp] }, count: 1 });
+      } else {
+        assertChecks.push({ store, countGte: addedRows.length });
+      }
+    }
+  }
+  return {
+    expect: terms.join(','),
+    json: jsonExpect,
+    ...(assertChecks.length ? { assertChecks } : {}),
+  };
 }

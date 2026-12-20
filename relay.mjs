@@ -39,6 +39,7 @@ import { buildReportMarkdown, buildReportJson } from './report.mjs';
 import {
   STRICT_CRV_TYPES, LONG_POLL_TYPES, DEFAULT_MACRO_TYPES, TIMEOUT_VERIFIABLE_TYPES,
   AUTO_SCREENSHOT_ON_FAILURE_TYPES, READ_CACHEABLE_TYPES, MUTATING_TYPES, COMMAND_TYPES,
+  PRUNABLE_READ_TYPES,
 } from './command-registry.mjs';
 import { RELAY_SOURCE_FILES, writePidfile, removePidfile, readPidfile, pidAlive, recordRelayEvent, readRelayEvents, summarizeRelayEvents, registerRelay, unregisterRelay, reapLeakedRelays } from './relay-control.mjs';
 import { currentInjectBuild } from './build-id.mjs';
@@ -128,6 +129,8 @@ function getMutationCounter(sessionId) {
 }
 function bumpMutationCounter(sessionId) {
   sessionMutationCounters.set(sessionId, getMutationCounter(sessionId) + 1);
+  // Proactively drop invalidated cached reads so stale multi-MB payloads don't sit in RAM until session end.
+  readResultCache.delete(sessionId);
 }
 
 // inject.js stamps every reply with its page-change counter (pageEpoch). The
@@ -222,18 +225,21 @@ function noteScopedRead(sessionId, result, { agentName = DEFAULT_AGENT, type, pa
   t.avoidedBytes += avoided;
 }
 
-const readCacheKey = (agentName, type, params) => (READ_CACHEABLE_TYPES.has(type) ? `${agentName}::${type}::${JSON.stringify(params ?? {})}` : null);
+const canonicalJson = (v) => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return JSON.stringify(v ?? {});
+  return JSON.stringify(Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))));
+};
+const readCacheKey = (agentName, type, params) => (READ_CACHEABLE_TYPES.has(type) ? `${agentName}::${type}::${canonicalJson(params ?? {})}` : null);
+const READ_CACHE_MAX_PER_SESSION = 64;
 
-// A hit needs the relay-side mutation counter unchanged AND the page's own
-// change counter unchanged: a page that moved on its own (fetch landed, timer
-// re-render, app wrote IndexedDB) must not be answered from the cache. The
-// probe is one tiny round trip - the saving is the read's payload, not the trip.
 async function lookupReadCache(sessionId, cacheKey, agentName) {
+  const counterAtStart = getMutationCounter(sessionId);
   const cached = readResultCache.get(sessionId)?.get(cacheKey);
-  if (!cached || cached.mutationCounter !== getMutationCounter(sessionId)) return null;
+  if (!cached || cached.mutationCounter !== counterAtStart) return null;
   if (cached.pageEpoch === undefined) return cached; // page predates page.epoch - relay-side check only
   try {
     const { epoch } = await dispatchCommand('page.epoch', {}, PING_TIMEOUT_MS, agentName);
+    if (getMutationCounter(sessionId) !== counterAtStart) return null;
     if (epoch === cached.pageEpoch) return cached;
   } catch { /* unreachable page: fall through to a real dispatch, which reports the real error */ }
   readResultCache.get(sessionId)?.delete(cacheKey);
@@ -241,10 +247,16 @@ async function lookupReadCache(sessionId, cacheKey, agentName) {
   return null;
 }
 
-function storeReadCache(sessionId, cacheKey, result, actionId) {
-  if (!readResultCache.has(sessionId)) readResultCache.set(sessionId, new Map());
+function storeReadCache(sessionId, cacheKey, result, actionId, expectedMutationCounter) {
+  const currentCounter = getMutationCounter(sessionId);
+  // Refuse to cache a pre-mutation read if a mutation completed while this read was in flight.
+  if (expectedMutationCounter !== undefined && currentCounter !== expectedMutationCounter) return;
+  let bucket = readResultCache.get(sessionId);
+  if (!bucket) { bucket = new Map(); readResultCache.set(sessionId, bucket); }
+  if (bucket.has(cacheKey)) bucket.delete(cacheKey);
   const pageEpoch = result && typeof result === 'object' ? replyEpochs.get(result) : undefined;
-  readResultCache.get(sessionId).set(cacheKey, { result, actionId, mutationCounter: getMutationCounter(sessionId), pageEpoch, cachedAt: new Date().toISOString() });
+  bucket.set(cacheKey, { result, actionId, mutationCounter: currentCounter, pageEpoch, cachedAt: new Date().toISOString() });
+  while (bucket.size > READ_CACHE_MAX_PER_SESSION) bucket.delete(bucket.keys().next().value);
 }
 
 // Token budget for the active session (--token-budget): its level drives the read
@@ -322,14 +334,17 @@ function getStaleSourceFiles() {
 // `res.on('close')` alone is sufficient cleanup (confirmed fires reliably
 // on an abrupt disconnect) - no need for a matching req-side listener too.
 
+const MAX_SSE_CLIENTS = 64;
 function broadcastUpdate(kind, sessionId, extra = {}) {
-  if (kind === 'macro' || kind === 'analytics') macroCandidateCache = null; // the nudge's candidates read through this cache
+  if (kind === 'macro' || kind === 'analytics') macroCandidateCache = null;
   const payload = `event: update\ndata: ${JSON.stringify({ kind, sessionId, ...extra })}\n\n`;
   for (const res of sseClients) {
+    if (res.destroyed || res.writableEnded) { sseClients.delete(res); continue; }
     try {
       res.write(payload);
     } catch {
       sseClients.delete(res);
+      try { res.destroy(); } catch { /* ignore */ }
     }
   }
 }
@@ -356,38 +371,43 @@ function openDashboardInBrowser() {
 
 // ---------- WebSocket framing (server<->client, text frames only) ----------
 
-function encodeTextFrame(str) {
-  const payload = Buffer.from(str, 'utf8');
-  const len = payload.length;
-  let header;
+const MAX_WS_FRAME_BYTES = 32 * 1024 * 1024;
+
+function encodeFrame(opcode, payloadBuf) {
+  const len = payloadBuf.length;
+  const headerLen = len < 126 ? 2 : len < 65536 ? 4 : 10;
+  const out = Buffer.allocUnsafe(headerLen + len);
+  out[0] = 0x80 | (opcode & 0x0f);
   if (len < 126) {
-    header = Buffer.from([0x81, len]);
+    out[1] = len;
   } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x81;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
+    out[1] = 126;
+    out.writeUInt16BE(len, 2);
   } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x81;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
+    out[1] = 127;
+    out.writeBigUInt64BE(BigInt(len), 2);
   }
-  return Buffer.concat([header, payload]);
+  payloadBuf.copy(out, headerLen);
+  return out;
+}
+
+function encodeTextFrame(str) {
+  return encodeFrame(0x1, Buffer.from(str, 'utf8'));
+}
+
+function encodePongFrame(payloadBuf = Buffer.alloc(0)) {
+  return encodeFrame(0xA, payloadBuf.subarray(0, 125));
 }
 
 function encodeCloseFrame() {
   return Buffer.from([0x88, 0x00]);
 }
 
-// Parses ONE frame off the front of `buf`. Returns null if `buf` does not
-// yet contain a complete frame. Client->server frames are always masked
-// per RFC 6455 - a well-behaved browser WebSocket client always masks, and
-// an unmasked client frame is rejected as a protocol violation.
 function decodeFrame(buf) {
   if (buf.length < 2) return null;
   const b0 = buf[0];
   const b1 = buf[1];
+  const fin = (b0 & 0x80) !== 0;
   const opcode = b0 & 0x0f;
   const masked = (b1 & 0x80) !== 0;
   let len = b1 & 0x7f;
@@ -398,18 +418,41 @@ function decodeFrame(buf) {
     offset = 4;
   } else if (len === 127) {
     if (buf.length < 10) return null;
-    len = Number(buf.readBigUInt64BE(2));
+    const bigLen = buf.readBigUInt64BE(2);
+    if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) return { error: `frame too large (${bigLen} > ${MAX_WS_FRAME_BYTES})`, bytesConsumed: buf.length };
+    len = Number(bigLen);
     offset = 10;
   }
+  if (len > MAX_WS_FRAME_BYTES) return { error: `frame too large (${len} > ${MAX_WS_FRAME_BYTES})`, bytesConsumed: buf.length };
   if (!masked) return { error: 'unmasked client frame rejected', bytesConsumed: buf.length };
   if (buf.length < offset + 4) return null;
-  const maskKey = buf.subarray(offset, offset + 4);
+  const m0 = buf[offset];
+  const m1 = buf[offset + 1];
+  const m2 = buf[offset + 2];
+  const m3 = buf[offset + 3];
   offset += 4;
   if (buf.length < offset + len) return null;
-  const rawPayload = buf.subarray(offset, offset + len);
-  const payload = Buffer.alloc(len);
-  for (let i = 0; i < len; i += 1) payload[i] = rawPayload[i] ^ maskKey[i % 4];
-  return { opcode, text: payload.toString('utf8'), bytesConsumed: offset + len };
+  const payload = Buffer.allocUnsafe(len);
+  let i = 0;
+  const end4 = len - (len & 3);
+  for (; i < end4; i += 4) {
+    payload[i] = buf[offset + i] ^ m0;
+    payload[i + 1] = buf[offset + i + 1] ^ m1;
+    payload[i + 2] = buf[offset + i + 2] ^ m2;
+    payload[i + 3] = buf[offset + i + 3] ^ m3;
+  }
+  const mask = [m0, m1, m2, m3];
+  for (; i < len; i += 1) payload[i] = buf[offset + i] ^ mask[i & 3];
+  return { fin, opcode, payload, bytesConsumed: offset + len };
+}
+
+function rejectPendingForAgent(agentName, reason) {
+  for (const [id, entry] of pending) {
+    if (entry.agentName !== agentName) continue;
+    clearTimeout(entry.timer);
+    pending.delete(id);
+    entry.reject(new HttpError(503, `agent '${agentName}' disconnected while command was in flight (${reason})`));
+  }
 }
 
 function sendToAgent(obj, agentName) {
@@ -444,8 +487,8 @@ function safeHostname(origin) {
 // have a `session` object in scope - a session-less dispatch (briefing,
 // ping, before any "session start") has no pin to check against and is
 // never blocked here.
-function guardDispatchOrigin(type, agentName) {
-  const session = dbApi.getCurrentSession();
+function guardDispatchOrigin(type, agentName, sessionOverride) {
+  const session = sessionOverride ?? dbApi.getCurrentSession();
   if (!session) return;
   const liveOrigin = agents.get(agentName)?.origin ?? null;
   if (session.pinned_origin && liveOrigin && session.pinned_origin !== liveOrigin) {
@@ -453,7 +496,7 @@ function guardDispatchOrigin(type, agentName) {
   }
   if ((MUTATING_TYPES.has(type) || type === 'eval') && !session.allow_remote) {
     const hostname = liveOrigin ? safeHostname(liveOrigin) : null;
-    if (hostname && hostname !== 'localhost' && hostname !== '127.0.0.1') {
+    if (hostname && hostname !== 'localhost' && hostname !== '127.0.0.1' && hostname !== '::1' && hostname !== '[::1]') {
       throw new HttpError(403, `refusing to run '${type}' (a write/eval) against a non-local origin (${liveOrigin}) on agent '${agentName}' - this looks like a real site, not a local dev app. If this is genuinely intended, start the session with --allow-remote.`);
     }
   }
@@ -537,9 +580,20 @@ function handleAgentMessage(text, agentName) {
 // not every store in this app's IndexedDB layer uses keyPath: 'id', see
 // js/db.js) ----------
 
+function pathValue(row, keyPath) {
+  if (typeof keyPath !== 'string' || !keyPath) return undefined;
+  if (!keyPath.includes('.')) return row?.[keyPath];
+  let cur = row;
+  for (const part of keyPath.split('.')) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
 function keyOf(row, keyPath) {
-  if (Array.isArray(keyPath)) return JSON.stringify(keyPath.map((k) => row?.[k]));
-  return JSON.stringify(row?.[keyPath]);
+  if (Array.isArray(keyPath)) return JSON.stringify(keyPath.map((k) => pathValue(row, k)));
+  return JSON.stringify(pathValue(row, keyPath));
 }
 
 function computeDiff(beforeStores, afterStores) {
@@ -846,7 +900,7 @@ const sessionNudgeState = new Map(); // sessionId -> last replayable count a nud
 
 function maybeMidSessionNudge(sessionId, res) {
   try {
-    const replayableCount = dbApi.listActions(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
+    const replayableCount = dbApi.listSessionActionMeta(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
     if (replayableCount < 5) return;
     const lastNudgedAt = sessionNudgeState.get(sessionId) ?? 0;
     if (replayableCount - lastNudgedAt < (lastNudgedAt === 0 ? 5 : MID_SESSION_NUDGE_REPEAT_EVERY)) return;
@@ -909,11 +963,12 @@ const RISKY_SELECTOR_BLOCK = process.env.WEBSCOUT_RISKY_BLOCK === '1';
 // failures were forgotten and the warning started again from nothing. Rebuilds the counters from
 // the session's logged actions, once per session per process, before anything reads or writes them.
 function ensureFrictionSession(sessionId) {
+  if (!Number.isFinite(sessionId) || sessionId < 0) return;
   if (frictionHydrated.has(sessionId)) return;
   frictionHydrated.add(sessionId);
   if (frictionTracker.has(sessionId)) return;
   try {
-    const rows = dbApi.listActions(sessionId, { ascending: true });
+    const rows = dbApi.listSessionActionMeta(sessionId);
     if (rows.length) frictionTracker.restore(sessionId, rows, dbApi.listFrictionSessionState(sessionId));
   } catch { /* best-effort - an unreadable log just means a cold start, the old behaviour */ }
 }
@@ -1009,7 +1064,7 @@ function planFrictionReport(plan, agentName) {
     try { facts = frictionFactsFor(sessionId, step.type, step.params ?? {}, agentName); } catch { /* one unreadable step must not hide the rest */ }
     if (!facts) return;
     checked += 1;
-    const { assessment } = friction.evaluateSelectorRisk({ type: step.type, selector: facts.target.value, targetKind: facts.target.kind, entry: facts.entry, live: facts.live, state: null, origin: facts.origin });
+    const { assessment } = friction.evaluateSelectorRisk({ type: step.type, selector: facts.target.value, targetKind: facts.target.kind, entry: facts.entry, live: facts.live, state: null, origin: facts.origin, snoozedUntil: facts.snooze?.until ?? null });
     if (assessment) {
       const alt = facts.target.kind === 'selector' ? reliableAlternative(facts.entry?.recovery, facts.target.value) : null;
       risky.push({ step: index + 1, type: step.type, target: facts.target, key: facts.key, level: assessment.level, message: assessment.message, ...(alt ? { suggest: alt } : {}) });
@@ -1111,7 +1166,7 @@ function typeFactsFor(sessionId, type) {
   const counts = (a) => !(cutoff && a.started_at && a.started_at <= cutoff);
   const history = dbApi.listTypeHistory(type, sessionId);
   const prior = friction.tallyTypeFailures(history, { counts }).get(type) ?? { type, total: 0, failed: 0, wastedMs: 0 };
-  const own = friction.tallyTypeFailures(dbApi.listActions(sessionId).filter((a) => a.type === type), { counts }).get(type) ?? { type, total: 0, failed: 0, wastedMs: 0 };
+  const own = friction.tallyTypeFailures(dbApi.listSessionActionMeta(sessionId).filter((a) => a.type === type), { counts }).get(type) ?? { type, total: 0, failed: 0, wastedMs: 0 };
   const total = prior.total + own.total;
   const failed = prior.failed + own.failed;
   return { type, prior, session: own, total, failed, failureRate: total ? failed / total : 0, everFailedBefore: history.some((a) => !a.ok) }; // declared-fixed failures still happened
@@ -1152,7 +1207,7 @@ function buildMacroRiskPreview(sessionId, steps, stepOffset, agentName) {
       const e = facts?.entry;
       const live = facts?.live;
       if (!facts || (!e && !live)) continue; // no history and nothing failing this session: nothing to preview
-      const { assessment } = friction.evaluateSelectorRisk({ type: t.type, selector: facts.target.value, targetKind: facts.target.kind, entry: e, live, state: null, origin: facts.origin });
+      const { assessment } = friction.evaluateSelectorRisk({ type: t.type, selector: facts.target.value, targetKind: facts.target.kind, entry: e, live, state: null, origin: facts.origin, snoozedUntil: facts.snooze?.until ?? null });
       if (!assessment) continue;
       preview.push({
         stepIndex: i + stepOffset, type: step.type, selector: facts.target.value, ...(t.role ? { role: t.role } : {}), failCount: e?.failCount ?? live.fails, sessionCount: e?.sessionCount ?? 1,
@@ -1244,7 +1299,7 @@ function queueFrictionBroadcast(session, fromAgent, type, params, known) {
     let failCount = null;
     let crossed = false;
     if (selector) {
-      failCount = dbApi.listActions(session.id).filter((a) => !a.ok && a.type === type && a.params?.selector === selector).length;
+      failCount = dbApi.listSessionActionMeta(session.id).filter((a) => !a.ok && a.type === type && a.params?.selector === selector).length;
       crossed = failCount === friction.RISKY_SELECTOR_FAIL_THRESHOLD;
     }
     if (!known && !crossed) return;
@@ -1307,7 +1362,7 @@ function maybeMacroMatchNudge(sessionId, res) {
     const candidates = macroCandidates();
     if (!candidates?.length) return;
     const nudged = sessionMacroMatchNudged.get(sessionId) ?? new Set();
-    const recent = dbApi.listActions(sessionId, { ascending: true }).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type));
+    const recent = dbApi.listSessionActionMeta(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type));
     for (const macro of candidates) {
       if (nudged.has(macro.id) || recent.length < macro.steps.length) continue;
       const tail = recent.slice(-macro.steps.length);
@@ -1339,6 +1394,7 @@ function requireActiveSession() {
 function dropSessionMemory(sessionId) {
   readResultCache.delete(sessionId);
   sessionMutationCounters.delete(sessionId);
+  sessionNudgeState.delete(sessionId);
   sessionCacheAwarenessNudged.delete(sessionId);
   sessionCacheHitBytes.delete(sessionId);
   sessionMacroMatchNudged.delete(sessionId);
@@ -1403,13 +1459,26 @@ function sharedKnownIssueEntries(localEntries) {
   return out;
 }
 
+let knownIssuesCache = null; // { sig, loaded }
+function knownIssuesStatSig() {
+  const files = [KNOWN_ISSUES_PATH, ...sharedKnownIssueFiles()];
+  return files.map((f) => {
+    try { const st = fs.statSync(f); return `${f}:${st.mtimeMs}:${st.size}`; } catch { return `${f}:missing`; }
+  }).join('|');
+}
+
 function loadKnownIssues() {
+  const sig = knownIssuesStatSig();
+  if (knownIssuesCache && knownIssuesCache.sig === sig) return knownIssuesCache.loaded;
   let raw;
   try {
     raw = fs.readFileSync(KNOWN_ISSUES_PATH, 'utf8');
   } catch (err) {
     if (err.code !== 'ENOENT') throw new Error(`known-issues file unreadable: ${err.message}`);
-    if (!sharedKnownIssueFiles().length) return null;
+    if (!sharedKnownIssueFiles().length) {
+      knownIssuesCache = { sig, loaded: null };
+      return null;
+    }
     raw = '[]'; // no local file, but shared ones: they still apply
   }
   let parsed;
@@ -1424,11 +1493,6 @@ function loadKnownIssues() {
       return;
     }
     try {
-      // `remediation` stays a plain string everywhere it is printed/returned (backward compatible
-      // with every existing entry). It MAY instead be { text, retry: { type, params } } - `text` is
-      // then what every existing surface shows, and `retry` (same {type, params} shape /command
-      // takes) is what --auto-remediate re-dispatches once. A malformed retry drops the retry
-      // only, never the entry: the text hint is still worth having.
       let remediation = entry.remediation ?? null;
       let retry = null;
       if (remediation && typeof remediation === 'object') {
@@ -1445,7 +1509,9 @@ function loadKnownIssues() {
       warnings.push(`entry ${i} (${entry.id}) skipped: bad signature regex: ${err.message}`);
     }
   });
-  return { issues, warnings };
+  const loaded = { issues, warnings };
+  knownIssuesCache = { sig, loaded };
+  return loaded;
 }
 
 // Always an array when the check could run (empty = "checked, none matched"); null only when it
@@ -1561,7 +1627,24 @@ async function handleAsk(sessionIdInput, question) {
   const actions = dbApi.listActions(session.id);
   const snapshots = dbApi.listSnapshots(session.id);
   const diffs = dbApi.listDiffs(session.id).map((d) => dbApi.getDiff(d.id));
-  const { system_prompt, user_prompt } = buildPrompt({ session, actions, snapshots, diffs, question });
+  const consoleErrors = dbApi.listFailedConsoleEntriesForSession(session.id);
+  const netErrors = dbApi.listFailedNetEntriesForSession(session.id);
+  const verityRuns = dbApi.listVerityRuns(session.id);
+  let viz = null;
+  try {
+    viz = buildSessionViz({ session, actions: dbApi.listActionsForViz(session.id, { limit: 1500 }), snapshots, diffs, clicks: dbApi.listClickNavigations(session.id) });
+  } catch { /* best-effort */ }
+  const knownIssues = [];
+  const seenIssueIds = new Set();
+  for (const text of [
+    ...actions.filter((a) => !a.ok && a.error).map((a) => a.error),
+    ...consoleErrors.map((e) => e.message),
+    ...netErrors.map((e) => e.error || (e.status ? `HTTP ${e.status}` : '')),
+  ]) {
+    const { match } = matchKnownIssueForError(text);
+    if (match && !seenIssueIds.has(match.id)) { seenIssueIds.add(match.id); knownIssues.push(match); }
+  }
+  const { system_prompt, user_prompt } = buildPrompt({ session, actions, snapshots, diffs, question, viz, consoleErrors, netErrors, verityRuns, knownIssues });
 
   const askedAt = new Date().toISOString();
   let answer = null;
@@ -1600,6 +1683,7 @@ function notify(res, sessionId, input) {
 }
 
 function sendJson(res, status, body) {
+  if (res.writableEnded || res.destroyed) return;
   if (res.webscoutNotices?.length && !res.headersSent) { try { res.setHeader(notices.NOTICES_HEADER, notices.serializeNotices(res.webscoutNotices)); } catch { /* header is an extra, never the reply */ } }
   res.writeHead(status, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -1617,19 +1701,34 @@ function withCamelAliases(body) {
   return out;
 }
 
+const MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024;
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
+    const chunks = [];
+    let total = 0;
+    let failed = false;
+    req.on('data', (chunk) => {
+      if (failed) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_HTTP_BODY_BYTES) {
+        failed = true;
+        reject(new HttpError(413, `request body exceeds ${MAX_HTTP_BODY_BYTES} byte limit`));
+        req.resume();
+        return;
+      }
+      chunks.push(buf);
+    });
     req.on('end', () => {
-      if (!body) { resolve({}); return; }
+      if (failed) return;
+      if (!total) { resolve({}); return; }
       try {
-        resolve(JSON.parse(body));
+        resolve(JSON.parse(Buffer.concat(chunks, total).toString('utf8')));
       } catch {
         reject(new HttpError(400, 'invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => { if (!failed) { failed = true; reject(err); } });
   });
 }
 
@@ -1746,13 +1845,23 @@ function allFrictionTargets() {
 // What changed between a fix and the failure that followed it: the commits made in that window, from the project's own
 // git history (WEBSCOUT_GIT_DIR, default this directory). null = no git here / git unavailable; [] = git says nothing
 // was committed in between (so the relapse is probably not a code change: data, environment, a flaky page).
+const commitsBetweenCache = new Map(); // `${dir}|${since}|${until}` -> commits[] | null
+const COMMITS_CACHE_MAX = 256;
 function commitsBetween(since, until) {
   if (!since || !until) return null;
+  const gitDir = process.env.WEBSCOUT_GIT_DIR || __dirname;
+  const key = `${gitDir}|${since}|${until}`;
+  if (commitsBetweenCache.has(key)) return commitsBetweenCache.get(key);
+  let out = null;
   try {
-    const r = spawnSync('git', ['-C', process.env.WEBSCOUT_GIT_DIR || __dirname, 'log', `--since=${since}`, `--until=${until}`, '--format=%h\t%s', '-n', '8'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
-    if (r.status !== 0 || r.error) return null;
-    return r.stdout.split('\n').filter(Boolean).map((l) => { const [hash, ...rest] = l.split('\t'); return { hash, subject: rest.join('\t').slice(0, 120) }; });
-  } catch { return null; }
+    const r = spawnSync('git', ['-C', gitDir, 'log', `--since=${since}`, `--until=${until}`, '--format=%h\t%s', '-n', '8'], { encoding: 'utf8', timeout: 3000, windowsHide: true });
+    if (r.status === 0 && !r.error) {
+      out = r.stdout.split('\n').filter(Boolean).map((l) => { const [hash, ...rest] = l.split('\t'); return { hash, subject: rest.join('\t').slice(0, 120) }; });
+    }
+  } catch { out = null; }
+  commitsBetweenCache.set(key, out);
+  if (commitsBetweenCache.size > COMMITS_CACHE_MAX) commitsBetweenCache.delete(commitsBetweenCache.keys().next().value);
+  return out;
 }
 
 // The ids of known issues whose reviewBy has passed; a session start mentions them so the date does not go unseen.
@@ -1843,22 +1952,31 @@ async function gatherReportBundle(sessionId) {
 // append-only, so the cache is exact with two cheap reads: the rows logged since the last call (id above the newest
 // cached one) and the rows the db reports as updated since (its change feed, takeDirtyActionIds - delivered bytes,
 // intents). Nothing is guessed about "recent" rows. pruneOldResults / pruneOldReadRows drop the cache.
-let actionsMemo = null; // action rows, id ascending, result bodies dropped (analytics never reads them; keeping them would pin the whole history in memory)
+let actionsMemo = null; // action rows, id ascending, result bodies dropped
+let actionsMemoIndex = null; // actionId -> index in actionsMemo for O(1) dirty updates
 // Only a golden diff's summary is read from a result (the "still dirty" panel); every other body is dropped.
 const slimAction = (a) => ({ ...a, result: a.type === 'idb.diff' && a.result ? { summary: a.result.summary } : null, result_json: null });
 function allActionsIncremental() {
   if (!actionsMemo) {
     actionsMemo = dbApi.listAllActions().actions.map(slimAction);
+    actionsMemoIndex = new Map(actionsMemo.map((row, idx) => [row.id, idx]));
     dbApi.takeDirtyActionIds(); // everything was just read fresh
   } else {
     const lastId = actionsMemo.length ? actionsMemo[actionsMemo.length - 1].id : 0;
     const dirty = dbApi.takeDirtyActionIds().filter((id) => id <= lastId);
     if (dirty.length) {
-      const fresh = new Map(dbApi.listAllActionsByIds(dirty).map((row) => [row.id, slimAction(row)]));
-      actionsMemo = actionsMemo.map((row) => fresh.get(row.id) ?? row);
+      for (const row of dbApi.listAllActionsByIds(dirty)) {
+        const idx = actionsMemoIndex.get(row.id);
+        if (idx !== undefined) actionsMemo[idx] = slimAction(row);
+      }
     }
     const added = dbApi.listAllActionsFrom(lastId + 1).actions.map(slimAction);
-    if (added.length) actionsMemo = actionsMemo.concat(added);
+    if (added.length) {
+      for (const row of added) {
+        actionsMemoIndex.set(row.id, actionsMemo.length);
+        actionsMemo.push(row);
+      }
+    }
   }
   return { actions: actionsMemo, skipped: Math.max(0, dbApi.countActions() - actionsMemo.length) };
 }
@@ -2137,9 +2255,10 @@ function computeAnalytics() {
     if (!a.ok || !DEFAULT_MACRO_TYPES.has(a.type)) continue;
     replayableCountBySession.set(a.session_id, (replayableCountBySession.get(a.session_id) ?? 0) + 1);
   }
+  const sessionsById = new Map(sessions.map((s) => [s.id, s]));
   const nudgeEligibleSessions = [...replayableCountBySession.entries()]
     .filter(([, count]) => count >= NUDGE_ELIGIBLE_THRESHOLD)
-    .map(([sessionId, count]) => ({ sessionId, count, goal: sessions.find((s) => s.id === sessionId)?.goal ?? null }));
+    .map(([sessionId, count]) => ({ sessionId, count, goal: sessionsById.get(sessionId)?.goal ?? null }));
   const macroAdoption = {
     nudgeEligibleSessionCount: nudgeEligibleSessions.length,
     macrosEverRecorded: macros.length,
@@ -2289,7 +2408,8 @@ function computeAnalytics() {
   }
   if (wasteBySession[0]) {
     const w = wasteBySession[0];
-    topFrictionItems.push({ kind: 'wasteBySession', severity: Math.round((w.wastePct / 100) * w.calls), summary: `session ${w.sessionId}${w.goal ? ` ("${w.goal}")` : ''} wasted ${Math.round(w.wastePct)}% of ${w.calls} calls` });
+    const pct = Math.round(w.wastePct * 100);
+    topFrictionItems.push({ kind: 'wasteBySession', severity: Math.round(w.wastePct * w.calls), summary: `session ${w.sessionId}${w.goal ? ` ("${w.goal}")` : ''} wasted ${pct}% of ${w.calls} calls` });
   }
   // Host resources (scratch dirs/MB, orphan browsers, free disk) from the cached host-health snapshot - peeked, never
   // awaited, so analytics stays synchronous and fast; null until the first background scan lands (or scan disabled).
@@ -2385,15 +2505,10 @@ function getAnalytics() {
 // it fail (or, for a selector, fail more than once) - as "emergent", the moment it happens
 // instead of only after it quietly repeats enough to rank on its own.
 function emergentFrictionForSession(sessionId) {
-  const sessionFails = dbApi.listActions(sessionId).filter((a) => !a.ok);
-  // Round-9 gap: this used to only scan dbApi.listActions (dom/idb/eval/net-wait/console-wait
-  // command dispatches) - a session's first-ever failing network request or console error,
-  // passively captured into net_entries/console_entries rather than dispatched as a command,
-  // was invisible here even though topFailedNetUrls/topFailedConsoleMessages (round 8) track
-  // the exact same data cross-session. Filtered to this session up front so the early-return
-  // below still skips computeAnalytics() for a session with no failures of any kind.
-  const sessionFailedNet = dbApi.listFailedNetEntries().filter((n) => n.session_id === sessionId);
-  const sessionFailedConsole = dbApi.listFailedConsoleEntries().filter((c) => c.session_id === sessionId);
+  const sessionAll = dbApi.listSessionActionMeta(sessionId);
+  const sessionFails = sessionAll.filter((a) => !a.ok);
+  const sessionFailedNet = dbApi.listFailedNetEntriesForSession(sessionId);
+  const sessionFailedConsole = dbApi.listFailedConsoleEntriesForSession(sessionId);
   if (!sessionFails.length && !sessionFailedNet.length && !sessionFailedConsole.length) return [];
   const analytics = computeAnalytics();
   const emergent = [];
@@ -2417,19 +2532,13 @@ function emergentFrictionForSession(sessionId) {
     failCountByTarget.set(key, g);
   }
   for (const [key, { count: countThisSession, target }] of failCountByTarget) {
-    // selectorFriction only lists failCount > 1 - below that threshold there is nothing
-    // to diff against yet, so a target failing exactly once this session is left for a
-    // later session to potentially flag, not reported as emergent on a single data point.
     if (countThisSession < 2) continue;
     const global = analytics.selectorFriction.find((s) => s.key === key);
     if (global && global.failCount === countThisSession) {
       emergent.push(`${target.kind} "${target.value}" (${friction.typeFamily(global.type)}) failed ${countThisSession}x this session - the first session ever to see it fail more than once.`);
     }
   }
-  // Types that already have failure history are skipped by the "first ever" diff above even
-  // when this session made them dramatically worse - flag a failure-rate spike against the
-  // rate across every OTHER session.
-  emergent.push(...friction.findRateSpikes(dbApi.listActions(sessionId), analytics.failureRateByType));
+  emergent.push(...friction.findRateSpikes(sessionAll, analytics.failureRateByType));
 
   const failCountByUrl = new Map();
   for (const n of sessionFailedNet) {
@@ -2503,6 +2612,7 @@ function resolveFrictionCluster(body, resolve) {
     done.push({ type: t.type, selector: t.selector, kind });
   }
   analyticsCache = null;
+  targetsMemo = null;
   broadcastUpdate('analytics', null);
   return { cluster: id || null, [resolve ? 'resolved' : 'unresolved']: done, count: done.length };
 }
@@ -2580,12 +2690,16 @@ async function computeDbVersionDrift() {
   }
 }
 
+let dbVersionDriftInFlight = null;
 async function getDbVersionDrift() {
   const now = Date.now();
   if (dbVersionDriftCache && (now - dbVersionDriftCache.at) < DB_VERSION_DRIFT_CACHE_MS) return dbVersionDriftCache.data;
-  const data = await computeDbVersionDrift();
-  dbVersionDriftCache = { at: now, data };
-  return data;
+  if (!dbVersionDriftInFlight) {
+    dbVersionDriftInFlight = computeDbVersionDrift()
+      .then((data) => { dbVersionDriftCache = { at: Date.now(), data }; return data; })
+      .finally(() => { dbVersionDriftInFlight = null; });
+  }
+  return dbVersionDriftInFlight;
 }
 
 // ---------- Repo info (dashboard's About panel) ----------
@@ -2635,6 +2749,7 @@ async function verifyAgainstBaseline(session, agentName, { baseline, stores, exp
   const where = baseline.where && typeof baseline.where === 'object' ? baseline.where : undefined;
   const { result: fresh, actionId: freshActionId } = await withLoggedAction(session.id, 'idb.snapshot', { stores, where, for: 'idb.verify', baselineId: baseline.id }, () => dispatchCommand('idb.snapshot', { stores, where }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
   const freshSnap = dbApi.saveSnapshot({ sessionId: session.id, actionId: freshActionId, stores: fresh.stores, agentName, where });
+  dbApi.setActionDelivered(freshActionId, 0); // internal snapshot; caller receives only the compact verify report
   const baselineStores = Object.fromEntries(Object.entries(baseline.stores || {}).filter(([name]) => stores.includes(name)));
   const diff = computeDiff(baselineStores, fresh.stores);
   const summary = summarizeDiff(diff);
@@ -2764,10 +2879,22 @@ const routes = [
       }
     },
   },
-  { method: 'GET', pattern: /^\/dashboard$/, isHtml: true, handler: async () => fs.readFileSync(path.join(__dirname, 'dashboard.html'), 'utf8') },
+  {
+    method: 'GET',
+    pattern: /^\/dashboard$/,
+    isHtml: true,
+    handler: async () => {
+      const p = path.join(__dirname, 'dashboard.html');
+      const mtimeMs = fs.statSync(p).mtimeMs;
+      if (!dashboardHtmlCache || dashboardHtmlCache.mtimeMs !== mtimeMs) {
+        dashboardHtmlCache = { mtimeMs, html: fs.readFileSync(p, 'utf8') };
+      }
+      return dashboardHtmlCache.html;
+    },
+  },
 
   // /sessions/* routes live in routes-sessions.mjs.
-  ...sessionsRoutes({ knownIssuesDue, LONG_POLL_TYPES, DEFAULT_MACRO_TYPES, MUTATING_TYPES, COMMAND_TYPES, dropAnalyticsCache: () => { analyticsCache = null; }, setMacroCandidateCache: (v) => { macroCandidateCache = v; }, BUDGET_STRICT_PCT, BUDGET_TIGHTEN_PCT, COMMAND_TIMEOUT_MS, DEFAULT_AGENT, HOST, HttpError, LEAN_GUARD_TOKENS, SNAPSHOT_TIMEOUT_MS, __dirname, agents, broadcastUpdate, buildBriefing, buildMacroCandidates, buildMacroRiskPreview, buildReportJson, buildReportMarkdown, buildSessionViz, bumpMutationCounter, computeAnalytics, computeDiff, dbApi, declareFrictionResolved, decorateEntriesWithKnownIssue, discoverTranscripts, dispatchCommand, dispatchTracked, dropSessionMemory, emergentFrictionForSession, exportTrace, friction, gatherReportBundle, http, importIntents, log, maybeAutoCalibrate, openDashboardInBrowser, path, pending, readJsonBody, readTranscriptFile, requireActiveSession, resolveSuggestionsForSession, sessionRunningTokens, sessionSavingsTally, summarizeByStore, withCamelAliases, withLoggedAction, writeTrace }),
+  ...sessionsRoutes({ knownIssuesDue, LONG_POLL_TYPES, DEFAULT_MACRO_TYPES, MUTATING_TYPES, COMMAND_TYPES, dropAnalyticsCache: () => { analyticsCache = null; targetsMemo = null; }, setMacroCandidateCache: (v) => { macroCandidateCache = v; }, BUDGET_STRICT_PCT, BUDGET_TIGHTEN_PCT, COMMAND_TIMEOUT_MS, DEFAULT_AGENT, HOST, HttpError, LEAN_GUARD_TOKENS, SNAPSHOT_TIMEOUT_MS, __dirname, agents, broadcastUpdate, buildBriefing, buildMacroCandidates, buildMacroRiskPreview, buildReportJson, buildReportMarkdown, buildSessionViz, bumpMutationCounter, computeAnalytics, computeDiff, dbApi, declareFrictionResolved, decorateEntriesWithKnownIssue, discoverTranscripts, dispatchCommand, dispatchTracked, dropSessionMemory, emergentFrictionForSession, exportTrace, friction, gatherReportBundle, http, importIntents, log, maybeAutoCalibrate, openDashboardInBrowser, path, pending, readJsonBody, readTranscriptFile, requireActiveSession, resolveSuggestionsForSession, sessionRunningTokens, sessionSavingsTally, summarizeByStore, withCamelAliases, withLoggedAction, writeTrace }),
   {
     // savings is cross-session/global by nature (a macro or a golden-diff
     // pair is reused across sessions, not scoped to one) - only surfaced on
@@ -2954,12 +3081,18 @@ const routes = [
           sessionId: session.id, type, agentName, params, cacheKey, full, hit, entry, actionId, opts: body.opts, budget, lean: session.lean,
           envGuardTokens: Number.isFinite(READ_GUARD_ENV_TOKENS) && READ_GUARD_ENV_TOKENS > 0 ? READ_GUARD_ENV_TOKENS : null,
         });
-        if (hit) noteCacheHit(session.id, sizeOf(full), shaped.outBytes);
+        if (hit) noteCacheHit(session.id, shaped.fullBytes, shaped.outBytes);
         else if (shaped.outBytes < shaped.fullBytes) dbApi.setActionDelivered(actionId, shaped.outBytes);
         if (shaped.mode !== 'full') { const t = tally(session.id); t.shapedCalls += 1; t.shapedBytes += shaped.spared; }
         const budgetNote = readPipeline.budgetNote(session.id, budget);
-        if (budgetNote) res.setHeader('x-webscout-budget', budgetNote);
-        if (shaped.hint) res.setHeader('x-webscout-hint', shaped.hint);
+        if (budgetNote) {
+          res.setHeader('x-webscout-budget', budgetNote);
+          notify(res, session.id, { kind: 'token-budget', level: budget?.level === 'strict' ? 'warn' : 'info', message: budgetNote });
+        }
+        if (shaped.hint) {
+          res.setHeader('x-webscout-hint', shaped.hint);
+          notify(res, session.id, { kind: 'read-hint', level: 'info', message: shaped.hint });
+        }
         return shaped.out;
       };
       if (cacheKey) {
@@ -2969,33 +3102,45 @@ const routes = [
           return deliverRead({ full: cached.result, hit: true, entry: cached, actionId: cached.actionId });
         }
       }
+      const mutationCounterBefore = getMutationCounter(session.id);
 
       let resultOut;
       let freshActionId;
-      // idb.put/idb.putMany --dry-run write nothing (readonly transaction,
-      // no .put() call in inject.js) - wrapping either in a before/after
-      // auto-snapshot+diff pair would pay real snapshot cost to prove a
-      // diff that can never be anything but empty.
       const isDryRunPut = (type === 'idb.put' || type === 'idb.putMany') && params?.dryRun === true;
+      const runWithRecovery = async () => {
+        try {
+          return { outcome: await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate), ranParams: params };
+        } catch (err) {
+          if (MUTATING_TYPES.has(type) && err instanceof HttpError && err.status === 504) bumpMutationCounter(session.id);
+          const retry = body.tryRecovery === true || (body.tryRecovery !== false && session.auto_recover) ? recoveryRetryFor(session.id, type, params, agentName, err) : null;
+          if (!retry) throw err;
+          const outcome = await dispatchTracked(session, type, retry.params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
+          const noticeText = `"${params.selector}" (${type}) failed; ran "${retry.recovery.selector}" instead (it worked ${retry.recovery.worked} of ${retry.recovery.of} times after this failure)`.replace(/[^\x20-\x7e]/g, '?');
+          res.setHeader('x-webscout-recovered', noticeText);
+          notify(res, session.id, { kind: 'recovered', message: noticeText, next: [notices.whyCommand(friction.typeFamily(type), params.selector)] });
+          return { outcome, ranParams: retry.params };
+        }
+      };
       if (session.strict_crv && STRICT_CRV_TYPES.has(type) && !isDryRunPut) {
-        // Scoped to session.strict_crv_stores when the session was started
-        // with `--stores a,b,c` - unscoped (stores: undefined) still means
-        // "whole db", same as before, so an old caller that never scoped
-        // keeps its old (slow, but complete) behavior.
         const autoStores = session.strict_crv_stores || undefined;
         const before = await withLoggedAction(session.id, 'idb.snapshot', { auto: true, phase: 'before', for: type, stores: autoStores }, () => dispatchCommand('idb.snapshot', { stores: autoStores }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
         const beforeSnap = dbApi.saveSnapshot({ sessionId: session.id, actionId: before.actionId, stores: before.result.stores, agentName });
+        dbApi.setActionDelivered(before.actionId, 0);
 
-        const triggering = await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
+        const { outcome: triggering } = await runWithRecovery();
+        // Mutation landed: bump mutationCounter right away so a failing after-snapshot can't leave stale cache entries.
+        if (MUTATING_TYPES.has(type)) bumpMutationCounter(session.id);
 
         const after = await withLoggedAction(session.id, 'idb.snapshot', { auto: true, phase: 'after', for: type, triggered_by_action_id: triggering.actionId, stores: autoStores }, () => dispatchCommand('idb.snapshot', { stores: autoStores }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
         const afterSnap = dbApi.saveSnapshot({ sessionId: session.id, actionId: after.actionId, stores: after.result.stores, agentName });
+        dbApi.setActionDelivered(after.actionId, 0);
 
         const diffOutcome = await withLoggedAction(session.id, 'idb.diff', { auto: true, triggered_by_action_id: triggering.actionId, idA: beforeSnap.id, idB: afterSnap.id }, async () => {
           const diff = computeDiff(before.result.stores, after.result.stores);
           return { diff, summary: summarizeDiff(diff) };
         }, agentName);
         const savedDiff = dbApi.saveDiff({ sessionId: session.id, actionId: diffOutcome.actionId, fromId: beforeSnap.id, toId: afterSnap.id, summary: diffOutcome.result.summary, diff: diffOutcome.result.diff });
+        dbApi.setActionDelivered(diffOutcome.actionId, JSON.stringify(savedDiff.summary).length);
 
         broadcastUpdate('action', session.id);
         broadcastUpdate('snapshot', session.id);
@@ -3003,35 +3148,22 @@ const routes = [
         maybeMidSessionNudge(session.id, res);
         maybeMacroMatchNudge(session.id, res);
 
-        // `--crv-compact` (session.strict_crv_compact): counts alone often are not enough to tell
-        // whether the right rows changed, and the only way to see more today is a second, full-body
-        // round trip to GET /state/diffs/:id. A sampled preview (same shape "idb verify"'s pass
-        // branch already returns) answers that in the SAME reply for the common case, without
-        // changing anything for a session that never asked for it - diff_summary/diff_id are
-        // unchanged either way, and the full diff is still saved and still fetchable by id.
         const compactSamples = session.strict_crv_compact
           ? Object.fromEntries(Object.entries(savedDiff.summary).map(([store]) => [store, sampleStoreDiff(diffOutcome.result.diff[store])]).filter(([, s]) => Object.keys(s).length))
           : undefined;
+
+        // Silent no-op mutation signal: a mutating click/fill/drag/write that succeeded with empty diff and no DOM mutation.
+        if (Object.keys(savedDiff.summary).length === 0 && triggering.result?.mutated === false && !triggering.result?.hrefChanged) {
+          const msg = `no-op write: "${type}"${params?.selector ? ` on "${params.selector}"` : ''} succeeded but changed neither DOM nor snapshotted IndexedDB stores.`;
+          notify(res, session.id, { kind: 'nudge', level: 'warn', message: msg });
+        }
 
         resultOut = {
           data: triggering.result,
           crv: { before_snapshot_id: beforeSnap.id, after_snapshot_id: afterSnap.id, diff_id: savedDiff.id, diff_summary: savedDiff.summary, ...(compactSamples && Object.keys(compactSamples).length ? { samples: compactSamples } : {}) },
         };
       } else {
-        let outcome;
-        let ranParams = params;
-        try {
-          outcome = await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
-        } catch (err) {
-          const retry = body.tryRecovery === true || (body.tryRecovery !== false && session.auto_recover) ? recoveryRetryFor(session.id, type, params, agentName, err) : null;
-          if (!retry) throw err;
-          // If the alternative fails too, its own error (with its own friction context) is what the caller gets.
-          outcome = await dispatchTracked(session, type, retry.params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
-          ranParams = retry.params;
-          const noticeText = `"${params.selector}" (${type}) failed; ran "${retry.recovery.selector}" instead (it worked ${retry.recovery.worked} of ${retry.recovery.of} times after this failure)`.replace(/[^\x20-\x7e]/g, '?');
-          res.setHeader('x-webscout-recovered', noticeText);
-          notify(res, session.id, { kind: 'recovered', message: noticeText, next: [notices.whyCommand(friction.typeFamily(type), params.selector)] });
-        }
+        const { outcome, ranParams } = await runWithRecovery();
         const { result, actionId } = outcome;
         noteScopedRead(session.id, result, { agentName, type, params: ranParams });
         broadcastUpdate('action', session.id);
@@ -3043,7 +3175,7 @@ const routes = [
 
       if (MUTATING_TYPES.has(type)) bumpMutationCounter(session.id);
       if (cacheKey) {
-        storeReadCache(session.id, cacheKey, resultOut, freshActionId);
+        storeReadCache(session.id, cacheKey, resultOut, freshActionId, mutationCounterBefore);
         return deliverRead({ full: resultOut, hit: false, actionId: freshActionId });
       }
       return resultOut;
@@ -3051,7 +3183,7 @@ const routes = [
   },
 
   // /state/* routes live in routes-state.mjs (snapshot, snapshots/:id, diff, diffs/:id, verify, restore).
-  ...stateRoutes({ broadcastUpdate, COMMAND_TIMEOUT_MS, computeDiff, dbApi, DEFAULT_AGENT, dispatchCommand, HttpError, readJsonBody, requireActiveSession, SNAPSHOT_TIMEOUT_MS, summarizeDiff, verifyAgainstBaseline, withLoggedAction }),
+  ...stateRoutes({ broadcastUpdate, bumpMutationCounter, COMMAND_TIMEOUT_MS, computeDiff, dbApi, DEFAULT_AGENT, dispatchCommand, HttpError, readJsonBody, requireActiveSession, SNAPSHOT_TIMEOUT_MS, summarizeDiff, verifyAgainstBaseline, withLoggedAction }),
 
   {
     // One call replacing the four hand-run before every CRV pass a real
@@ -3104,10 +3236,13 @@ const routes = [
           const query = await dispatchCommand('dom.query', { selector }, BRIEFING_TIMEOUT_MS, agentName);
           report.selectorPresent = !!query?.found;
           try {
-            const facts = frictionFactsFor(dbApi.getCurrentSession()?.id ?? -1, 'dom.click', { selector }, agentName);
-            const verdict = facts?.entry ? friction.evaluateSelectorRisk({ type: 'dom.click', selector, targetKind: 'selector', entry: facts.entry, live: facts.live, state: null, origin: facts.origin }) : null;
-            const alt = verdict?.assessment ? reliableAlternative(facts.entry.recovery, selector) : null;
-            if (alt) report.selectorSuggestion = { selector, alternative: alt.selector, evidence: alt.evidence, warning: verdict.assessment.message };
+            const curSid = dbApi.getCurrentSession()?.id ?? -1;
+            for (const checkType of ['dom.click', 'dom.fill', 'dom.wait']) {
+              const facts = frictionFactsFor(curSid, checkType, { selector }, agentName);
+              const verdict = facts?.entry ? friction.evaluateSelectorRisk({ type: checkType, selector, targetKind: 'selector', entry: facts.entry, live: facts.live, state: null, origin: facts.origin }) : null;
+              const alt = verdict?.assessment ? reliableAlternative(facts.entry.recovery, selector) : null;
+              if (alt) { report.selectorSuggestion = { selector, type: checkType, alternative: alt.selector, evidence: alt.evidence, warning: verdict.assessment.message }; break; }
+            }
           } catch { /* advisory only */ }
         } catch (err) {
           report.selectorPresent = null;
@@ -3144,6 +3279,12 @@ const routes = [
       // Host resources: warns (never fails the preflight) when the disk is low or browsers/profiles have leaked.
       try { report.host = hostHealth.preflightHostReport(); } catch { /* best-effort */ }
 
+      const warnings = [];
+      if (report.dbVersionDrift?.drift) warnings.push(`IndexedDB version drift: live v${report.dbVersionDrift.liveVersion} != source v${report.dbVersionDrift.sourceVersion}`);
+      const colliding = (report.agents ?? []).filter((a) => a.tabCollision);
+      if (colliding.length) warnings.push(`tab name collision detected on agent(s): ${colliding.map((a) => a.name).join(', ')}`);
+      if (warnings.length) report.warnings = warnings;
+
       report.ok = !(report.missingStores?.length) && (selector ? report.selectorPresent !== false : true) && !(report.bootErrors?.length);
       return report;
     },
@@ -3170,22 +3311,107 @@ const routes = [
       if (!type) throw new HttpError(400, 'type is required (the action to run between the two snapshots, e.g. "dom.click")');
       if (type === 'idb.snapshot') throw new HttpError(400, 'use "idb snapshot" for the baseline - "crv run" takes its own');
       const params = body.params ?? {};
-      maybeRiskySelectorWarn(session.id, type, params, res, agentName, body.ackRisk); // before the baseline is taken: a refusal must not leave a snapshot behind
+      // Validate expectations BEFORE snapshotting or mutating the page.
+      try { parseExpect(body.expect); } catch (err) { throw new HttpError(400, err.message); }
+      maybeRiskySelectorWarn(session.id, type, params, res, agentName, body.ackRisk);
+      maybeFrictionBroadcastNotice(session.id, agentName, res);
       const before = await withLoggedAction(session.id, 'idb.snapshot', { stores, for: 'crv.run', phase: 'before' }, () => dispatchCommand('idb.snapshot', { stores }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
       const savedBaseline = dbApi.saveSnapshot({ sessionId: session.id, actionId: before.actionId, stores: before.result.stores, agentName });
-      // saveSnapshot's own return value is a SUMMARY (id/counts/byteSize, no store content - see
-      // /state/snapshot's own reply) - verifyAgainstBaseline needs the full row content, the same
-      // read-back /state/verify does for an explicit baseline id.
-      const baseline = dbApi.getSnapshot(savedBaseline.id);
+      dbApi.setActionDelivered(before.actionId, 0);
+      const baseline = { ...savedBaseline, stores: before.result.stores };
       broadcastUpdate('snapshot', session.id);
+      // When action-scoped log witnesses are requested, capture pre-action cursors so pre-existing
+      // boot errors or earlier network requests do not cause false positives/negatives.
+      const witnessReq = body.witness && typeof body.witness === 'object' ? body.witness : null;
+      let preConsoleCursor = null;
+      let preNetCursor = null;
+      if (witnessReq?.consoleNoErrors) {
+        try {
+          const preC = await dispatchCommand('console.log', { level: 'error', limit: 200 }, BRIEFING_TIMEOUT_MS, agentName);
+          const list = preC?.entries ?? [];
+          preConsoleCursor = { len: list.length, lastKey: list.length ? JSON.stringify(list[list.length - 1]) : null };
+        } catch { /* fall back to full list after action */ }
+      }
+      if (typeof witnessReq?.netOk === 'string' && witnessReq.netOk) {
+        try {
+          const preN = await dispatchCommand('net.log', { urlContains: witnessReq.netOk, limit: 200 }, BRIEFING_TIMEOUT_MS, agentName);
+          const list = preN?.entries ?? [];
+          preNetCursor = { len: list.length, lastKey: list.length ? JSON.stringify(list[list.length - 1]) : null };
+        } catch { /* fall back to full list after action */ }
+      }
+      const sliceNewEntries = (afterList, cursor) => {
+        if (!cursor || cursor.len === 0) return afterList;
+        if (cursor.lastKey !== null) {
+          for (let i = afterList.length - 1; i >= 0; i -= 1) {
+            if (JSON.stringify(afterList[i]) === cursor.lastKey) return afterList.slice(i + 1);
+          }
+        }
+        return afterList.length >= cursor.len ? afterList.slice(cursor.len) : afterList;
+      };
       const dispatchTimeoutMs = LONG_POLL_TYPES.has(type) ? (Number(params?.timeoutMs) || 15000) + 5000 : COMMAND_TIMEOUT_MS;
-      // The pre-dispatch risky-selector warning for this action was issued before the baseline snapshot (above).
-      const { result: actionResult, actionId } = await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs);
+      let outcome;
+      try {
+        outcome = await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
+      } catch (err) {
+        if (MUTATING_TYPES.has(type) && err instanceof HttpError && err.status === 504) bumpMutationCounter(session.id);
+        const retry = body.tryRecovery === true || (body.tryRecovery !== false && session.auto_recover) ? recoveryRetryFor(session.id, type, params, agentName, err) : null;
+        if (!retry) throw err;
+        outcome = await dispatchTracked(session, type, retry.params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
+        const noticeText = `"${params.selector}" (${type}) failed; ran "${retry.recovery.selector}" instead (it worked ${retry.recovery.worked} of ${retry.recovery.of} times after this failure)`.replace(/[^\x20-\x7e]/g, '?');
+        res.setHeader('x-webscout-recovered', noticeText);
+        notify(res, session.id, { kind: 'recovered', message: noticeText, next: [notices.whyCommand(friction.typeFamily(type), params.selector)] });
+      }
+      const { result: actionResult, actionId } = outcome;
       broadcastUpdate('action', session.id);
       if (MUTATING_TYPES.has(type)) bumpMutationCounter(session.id);
+      maybeMidSessionNudge(session.id, res);
       maybeMacroMatchNudge(session.id, res);
       const report = await verifyAgainstBaseline(session, agentName, { baseline, stores, expect: body.expect, allowExtra: body.allowExtra, samples: body.samples, verbose: body.verbose });
-      return { action: { type, ok: true, actionId, result: actionResult }, ...report };
+      // Optional DOM / Net / Console witness assertions evaluated in the same crv run round trip.
+      let witness = null;
+      if (witnessReq) {
+        const checks = [];
+        if (witnessReq.consoleNoErrors) {
+          try {
+            const c = await dispatchCommand('console.log', { level: 'error', limit: 200 }, BRIEFING_TIMEOUT_MS, agentName);
+            const errs = sliceNewEntries(c?.entries ?? [], preConsoleCursor);
+            checks.push({ kind: 'consoleNoErrors', pass: errs.length === 0, count: errs.length, ...(errs.length ? { sample: errs.slice(-3).map((e) => e.message) } : {}) });
+          } catch (err) {
+            checks.push({ kind: 'consoleNoErrors', pass: false, error: err.message });
+          }
+        }
+        if (typeof witnessReq.netOk === 'string' && witnessReq.netOk) {
+          try {
+            const n = await dispatchCommand('net.log', { urlContains: witnessReq.netOk, limit: 200 }, BRIEFING_TIMEOUT_MS, agentName);
+            const entries = sliceNewEntries(n?.entries ?? [], preNetCursor);
+            const okMatch = entries.some((e) => !e.error && Number(e.status) >= 200 && Number(e.status) < 400);
+            checks.push({ kind: 'netOk', pattern: witnessReq.netOk, pass: okMatch, matched: entries.length });
+          } catch (err) {
+            checks.push({ kind: 'netOk', pattern: witnessReq.netOk, pass: false, error: err.message });
+          }
+        }
+        if (typeof witnessReq.domPresent === 'string' && witnessReq.domPresent) {
+          try {
+            const q = await dispatchCommand('dom.query', { selector: witnessReq.domPresent, meta: true }, BRIEFING_TIMEOUT_MS, agentName);
+            checks.push({ kind: 'domPresent', selector: witnessReq.domPresent, pass: !!q?.found, matchCount: q?.matchCount ?? 0 });
+          } catch (err) {
+            checks.push({ kind: 'domPresent', selector: witnessReq.domPresent, pass: false, error: err.message });
+          }
+        }
+        if (witnessReq.domText && typeof witnessReq.domText.selector === 'string') {
+          try {
+            const q = await dispatchCommand('dom.query', { selector: witnessReq.domText.selector, pick: ['text'] }, BRIEFING_TIMEOUT_MS, agentName);
+            const text = String(q?.text ?? '');
+            const needle = String(witnessReq.domText.contains ?? '');
+            checks.push({ kind: 'domText', selector: witnessReq.domText.selector, contains: needle, pass: !!q?.found && text.includes(needle) });
+          } catch (err) {
+            checks.push({ kind: 'domText', selector: witnessReq.domText.selector, pass: false, error: err.message });
+          }
+        }
+        witness = { passed: checks.every((c) => c.pass), checks };
+      }
+      const finalReport = witness ? { ...report, passed: Boolean(report.passed && witness.passed), witness } : report;
+      return { action: { type, ok: true, actionId, result: actionResult }, ...finalReport };
     },
   },
 
@@ -3238,6 +3464,7 @@ const routes = [
       } catch (err) {
         throw new HttpError(400, err.message);
       }
+      bumpMutationCounter(session.id);
       broadcastUpdate('action', session.id);
       return { actionId: logged.actionId, ...logged.result };
     },
@@ -3252,7 +3479,7 @@ const routes = [
     // pass/fail shape.
     method: 'POST',
     pattern: /^\/repair\/verify$/,
-    handler: async (req) => {
+    handler: async (req, _m, res) => {
       if (!repairApi.isEnabled()) throw new HttpError(403, 'self-repair loop is disabled - enable it first ("repair enable" / the dashboard kill-switch)');
       const body = await readJsonBody(req);
       const agentName = body.agent || DEFAULT_AGENT;
@@ -3263,16 +3490,17 @@ const routes = [
       if (!type) throw new HttpError(400, 'type is required (the same action that originally failed, replayed now against the patched code)');
       if (type === 'idb.snapshot') throw new HttpError(400, 'use "idb snapshot" for the baseline - "repair verify" takes its own');
       const params = body.params ?? {};
+      try { parseExpect(body.expect); } catch (err) { throw new HttpError(400, err.message); }
+      maybeRiskySelectorWarn(session.id, type, params, res, agentName, body.ackRisk);
       const before = await withLoggedAction(session.id, 'idb.snapshot', { stores, for: 'repair.verify', phase: 'before' }, () => dispatchCommand('idb.snapshot', { stores }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
       const savedBaseline = dbApi.saveSnapshot({ sessionId: session.id, actionId: before.actionId, stores: before.result.stores, agentName });
-      const baseline = dbApi.getSnapshot(savedBaseline.id);
+      dbApi.setActionDelivered(before.actionId, 0);
+      const baseline = { ...savedBaseline, stores: before.result.stores };
       broadcastUpdate('snapshot', session.id);
-      const { result: actionResult, actionId: replayedActionId } = await dispatchTracked(session, type, params, agentName, COMMAND_TIMEOUT_MS);
+      const dispatchTimeoutMs = LONG_POLL_TYPES.has(type) ? (Number(params?.timeoutMs) || 15000) + 5000 : COMMAND_TIMEOUT_MS;
+      const { result: actionResult, actionId: replayedActionId } = await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
       broadcastUpdate('action', session.id);
       if (MUTATING_TYPES.has(type)) bumpMutationCounter(session.id);
-      // verifyAgainstBaseline's own report shape (buildVerifyReport, crv-verify.mjs) carries the
-      // pass/fail flag as `passed`, not `ok` - matched exactly here rather than renamed, so a
-      // caller comparing this against /state/verify's or /crv/run's own reply sees the same field.
       const report = await verifyAgainstBaseline(session, agentName, { baseline, stores, expect: body.expect, allowExtra: body.allowExtra, samples: body.samples, verbose: body.verbose });
       const patchActionId = body.patchActionId !== undefined && body.patchActionId !== null ? Number(body.patchActionId) : null;
       const { actionId: verifyActionId } = await withLoggedAction(
@@ -3282,7 +3510,13 @@ const routes = [
         'repair',
       );
       broadcastUpdate('action', session.id);
-      return { pass: report.passed, verifyActionId, replayedActionId, action: { type, actionId: replayedActionId, result: actionResult }, ...report };
+      // Close the repair -> friction resolution loop: if a confirmed fix targeted a tracked selector/store, offer mark-fixed.
+      const next = [];
+      if (report.passed) {
+        const target = friction.frictionTarget(type, params, frictionOriginFor(agentName, type));
+        if (target) next.push(notices.fixedCommand(friction.typeFamily(type), target.value));
+      }
+      return { pass: report.passed, verifyActionId, replayedActionId, action: { type, actionId: replayedActionId, result: actionResult }, ...report, ...(next.length ? { next } : {}) };
     },
   },
   {
@@ -3312,19 +3546,15 @@ const routes = [
     method: 'GET',
     pattern: /^\/repair\/activity$/,
     handler: async () => {
-      const { actions } = dbApi.listAllActions();
+      const actions = dbApi.listActionsByTypes(['fs.patch', 'repair.verify'], { limit: 300 });
       const goalBySession = new Map(dbApi.listSessions().map((s) => [s.id, s.goal]));
-      const rows = actions
-        .filter((a) => a.type === 'fs.patch' || a.type === 'repair.verify')
-        .sort((x, y) => y.id - x.id)
-        .slice(0, 300)
-        .map((a) => ({
-          id: a.id, sessionId: a.session_id, goal: goalBySession.get(a.session_id) ?? null,
-          type: a.type, ok: a.ok, startedAt: a.started_at, error: a.error,
-          file: a.params?.file ?? null, find: a.params?.find ?? null, replace: a.params?.replace ?? null,
-          fixesActionId: a.params?.fixesActionId ?? null, patchActionId: a.params?.patchActionId ?? null,
-          pass: a.type === 'repair.verify' ? (a.result?.pass ?? null) : null,
-        }));
+      const rows = actions.map((a) => ({
+        id: a.id, sessionId: a.session_id, goal: goalBySession.get(a.session_id) ?? null,
+        type: a.type, ok: a.ok, startedAt: a.started_at, error: a.error,
+        file: a.params?.file ?? null, find: a.params?.find ?? null, replace: a.params?.replace ?? null,
+        fixesActionId: a.params?.fixesActionId ?? null, patchActionId: a.params?.patchActionId ?? null,
+        pass: a.type === 'repair.verify' ? (a.result?.pass ?? null) : null,
+      }));
       const patches = rows.filter((r) => r.type === 'fs.patch');
       const verifies = rows.filter((r) => r.type === 'repair.verify');
       return {
@@ -3344,9 +3574,9 @@ const routes = [
 
   // Friction routes live in routes-friction.mjs (mark fixed, explain, targets, notices, regressions, prune, known-issues).
   ...frictionRoutes({
-    allActionsIncremental, allFrictionTargets, broadcastUpdate, COMMAND_TYPES, commitsBetween, compileSignature, computeAnalytics, dbApi, declareFrictionResolved, DEFAULT_AGENT, ensureFrictionSession, frictionFactsFor, frictionTargetFromBody, frictionTracker, getAnalytics, HOST, HttpError, KNOWN_ISSUES_PATH, loadKnownIssues, PORT, readJsonBody, readKnownIssuesRaw, readSharedKnownIssues, resolveFrictionCluster,
-    dropAnalyticsCache: () => { analyticsCache = null; },
-    dropActionsMemo: () => { actionsMemo = null; },
+    allActionsIncremental, allFrictionTargets, broadcastUpdate, COMMAND_TYPES, PRUNABLE_READ_TYPES, commitsBetween, compileSignature, computeAnalytics, dbApi, declareFrictionResolved, DEFAULT_AGENT, ensureFrictionSession, frictionFactsFor, frictionTargetFromBody, frictionTracker, getAnalytics, HOST, HttpError, KNOWN_ISSUES_PATH, loadKnownIssues, PORT, preflightHostReport: hostHealth.preflightHostReport, readJsonBody, readKnownIssuesRaw, readSharedKnownIssues, resolveFrictionCluster,
+    dropAnalyticsCache: () => { analyticsCache = null; targetsMemo = null; },
+    dropActionsMemo: () => { actionsMemo = null; actionsMemoIndex = null; },
   }),
 
   // ---- Host health (dashboard panels): scratch dirs/MB, owners, orphan browsers, free disk, trend, per-session
@@ -3389,17 +3619,32 @@ const routes = [
   },
 ];
 
+let dashboardHtmlCache = null; // { mtimeMs, html }
+const DASHBOARD_CSP = "default-src 'self'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
+
 const server = http.createServer(async (req, res) => {
-  const { pathname } = new URL(req.url, `http://${HOST}`);
+  let pathname;
+  try {
+    pathname = new URL(req.url, `http://${HOST}`).pathname;
+  } catch {
+    sendJson(res, 400, { ok: false, error: 'malformed request URL' });
+    return;
+  }
 
   // SSE is handled outside the generic JSON router - the response stays
   // open indefinitely instead of ending after one write.
   if (req.method === 'GET' && pathname === '/events') {
+    if (sseClients.size >= MAX_SSE_CLIENTS) {
+      sendJson(res, 503, { ok: false, error: 'too many SSE subscribers' });
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
     res.flushHeaders?.();
     res.write('retry: 2000\n\n');
     sseClients.add(res);
-    res.on('close', () => sseClients.delete(res));
+    const dropSse = () => sseClients.delete(res);
+    res.on('close', dropSse);
+    res.on('error', dropSse);
     return;
   }
 
@@ -3412,18 +3657,15 @@ const server = http.createServer(async (req, res) => {
     const match = pathname.match(route.pattern);
     const result = await route.handler(req, match, res);
     if (route.isHtml) {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': DASHBOARD_CSP,
+        'X-Content-Type-Options': 'nosniff',
+        'X-Frame-Options': 'DENY',
+      });
       res.end(result);
       return;
     }
-    // Running session token total, delivered via response HEADER (same
-    // established convention as x-webscout-nudge above - never folded into
-    // the JSON body, so it can't change the shape of any command's own real
-    // result). Lets an operator see cumulative cost build up call-by-call
-    // instead of only discovering it after the fact via "token-report" -
-    // confirmed real gap: a 278K-token idb.snapshot surfaced only in a
-    // post-hoc audit, well after the session that paid for it was over.
-    // Best-effort - never blocks or fails a reply over this.
     try {
       const staleFiles = getStaleSourceFiles();
       if (staleFiles.length) res.setHeader('x-webscout-relay-stale', staleFiles.join(','));
@@ -3431,42 +3673,49 @@ const server = http.createServer(async (req, res) => {
       if (staleAgents.length) res.setHeader('x-webscout-agent-stale', staleAgents.join(','));
       const activeSession = dbApi.getCurrentSession();
       if (activeSession) {
-        // + cache-hit bytes: see sessionCacheHitBytes above - a cache hit
-        // never writes an actions row, so the DB-side sum alone would
-        // silently undercount the bytes this reply (and every earlier
-        // cache-hit reply this session) actually put in front of the agent.
         const totalTokens = sessionRunningTokens(activeSession.id);
         res.setHeader('x-webscout-session-tokens', String(totalTokens));
-        // What THIS call added to the running total. Known only once a first
-        // total was seen for the session by this process (a relay restarted
-        // mid-session has no baseline, so it sends nothing rather than
-        // reporting the whole prior total as one call's cost).
         const prevTotal = lastReportedSessionTokens.get(activeSession.id);
         if (prevTotal !== undefined) {
           const callTokens = Math.max(0, totalTokens - prevTotal);
           res.setHeader('x-webscout-call-tokens', String(callTokens));
-          // A running total after every call is noise: only a call that added a lot, or a total
-          // that crossed its next doubling (5k, 10k, 20k, ...), is worth the caller's tokens.
           if (callTokens < NOTABLE_CALL_TOKENS && tokenMilestone(totalTokens) === tokenMilestone(prevTotal)) res.setHeader('x-webscout-tokens-quiet', '1');
         }
-        lastReportedSessionTokens.set(activeSession.id, totalTokens);
+        // Only advance the baseline on non-GET routes (or initial baseline), so 3s dashboard GET polls
+        // never race and consume a command's callTokens delta.
+        if (req.method !== 'GET' || prevTotal === undefined) {
+          lastReportedSessionTokens.set(activeSession.id, totalTokens);
+        }
       }
     } catch { /* best-effort only */ }
     sendJson(res, 200, { ok: true, result });
   } catch (err) {
-    // db.mjs's lookup functions (getSession/getSnapshot/getDiff) throw a
-    // plain Error with this exact "no such <thing>: <id>" prefix on a
-    // missing row - translated to 404 here rather than teaching the
-    // persistence layer about HTTP status codes.
     const status = err instanceof HttpError ? err.status : (err.message?.startsWith('no such ') ? 404 : 500);
     let notice = null;
     try { notice = notices.errorNotice({ status, message: err.message }); } catch { /* best-effort */ }
     sendJson(res, status, { ok: false, error: err.message, extra: err.extra, ...(notice ? { notice } : {}) });
   }
 });
+server.on('error', (err) => { console.error('[web-scout relay] server error:', err.message); });
 
 server.on('upgrade', (req, socket) => {
-  const { pathname, searchParams } = new URL(req.url, `http://${HOST}`);
+  let agentNameRef = null;
+  socket.on('error', () => {
+    if (!agentNameRef) return;
+    const entry = agents.get(agentNameRef);
+    if (entry && entry.socket === socket) {
+      agents.delete(agentNameRef);
+      rejectPendingForAgent(agentNameRef, 'socket error');
+    }
+  });
+  let pathname;
+  let searchParams;
+  try {
+    ({ pathname, searchParams } = new URL(req.url, `http://${HOST}`));
+  } catch {
+    socket.destroy();
+    return;
+  }
   if (pathname !== '/agent') {
     socket.destroy();
     return;
@@ -3477,6 +3726,7 @@ server.on('upgrade', (req, socket) => {
     return;
   }
   const agentName = searchParams.get('name') || DEFAULT_AGENT;
+  agentNameRef = agentName;
   const loadId = searchParams.get('loadId') || null;
   const build = searchParams.get('build') || null;
   const origin = searchParams.get('origin') || null;
@@ -3489,20 +3739,16 @@ server.on('upgrade', (req, socket) => {
     + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
   );
 
-  // A new connection under the SAME name replaces the prior one - unchanged
-  // behavior for the default single-tab case. Different names coexist.
   const existing = agents.get(agentName);
   const replacingLive = !!(existing && !existing.socket.destroyed);
   if (replacingLive) {
     log(`replacing previously connected agent '${agentName}'`);
+    rejectPendingForAgent(agentName, 'replaced by newer connection');
     existing.socket.destroy();
   }
-  // Collision bookkeeping, surfaced by "crv preflight": two real tabs connecting under one name take
-  // the connection from each other, and from the caller's side that looks like the agent's origin
-  // flip-flopping between calls. The counters carry over from the entry being replaced so a
-  // back-and-forth fight accumulates instead of resetting to 1 each time.
   agents.set(agentName, {
-    socket, buffer: Buffer.alloc(0), connectedAt: Date.now(), lastAckAt: null, loadId, build, origin, path: pagePath,
+    socket, chunks: [], bufferedBytes: 0, fragChunks: [], fragBytes: 0,
+    connectedAt: Date.now(), lastAckAt: null, loadId, build, origin, path: pagePath,
     replacedCount: (existing?.replacedCount ?? 0) + (replacingLive ? 1 : 0),
     lastReplacedAt: replacingLive ? Date.now() : (existing?.lastReplacedAt ?? null),
   });
@@ -3511,56 +3757,95 @@ server.on('upgrade', (req, socket) => {
 
   socket.on('data', (chunk) => {
     const entry = agents.get(agentName);
-    if (!entry || entry.socket !== socket) return; // this socket was already replaced
-    entry.buffer = Buffer.concat([entry.buffer, chunk]);
+    if (!entry || entry.socket !== socket) return;
+    entry.bufferedBytes += chunk.length;
+    if (entry.bufferedBytes > MAX_WS_FRAME_BYTES + 1024) {
+      log('protocol error from agent: receive buffer exceeded limit');
+      socket.destroy();
+      return;
+    }
+    entry.chunks.push(chunk);
+    // Only flatten chunks when we have enough bytes to inspect/consume frames.
+    let buf = entry.chunks.length === 1 ? entry.chunks[0] : Buffer.concat(entry.chunks, entry.bufferedBytes);
+    let offset = 0;
     for (;;) {
-      const frame = decodeFrame(entry.buffer);
+      const view = offset === 0 ? buf : buf.subarray(offset);
+      const frame = decodeFrame(view);
       if (!frame) break;
-      entry.buffer = entry.buffer.subarray(frame.bytesConsumed);
+      offset += frame.bytesConsumed;
       if (frame.error) {
         log('protocol error from agent:', frame.error);
         socket.destroy();
-        break;
+        return;
       }
       if (frame.opcode === 0x8) { // close
         socket.end(encodeCloseFrame());
-        break;
+        rejectPendingForAgent(agentName, 'close frame received');
+        return;
       }
-      if (frame.opcode === 0x1) { // text
-        handleAgentMessage(frame.text, agentName);
+      if (frame.opcode === 0x9) { // ping -> pong
+        try { socket.write(encodePongFrame(frame.payload)); } catch { /* ignore */ }
+        continue;
       }
+      if (frame.opcode === 0x1 || frame.opcode === 0x0) {
+        if (frame.opcode === 0x1 && frame.fin && entry.fragChunks.length === 0) {
+          handleAgentMessage(frame.payload.toString('utf8'), agentName);
+        } else {
+          entry.fragBytes += frame.payload.length;
+          if (entry.fragBytes > MAX_WS_FRAME_BYTES) {
+            log('protocol error from agent: fragmented message exceeded limit');
+            socket.destroy();
+            return;
+          }
+          entry.fragChunks.push(frame.payload);
+          if (frame.fin) {
+            const full = Buffer.concat(entry.fragChunks, entry.fragBytes).toString('utf8');
+            entry.fragChunks = [];
+            entry.fragBytes = 0;
+            handleAgentMessage(full, agentName);
+          }
+        }
+      }
+    }
+    if (offset >= buf.length) {
+      entry.chunks = [];
+      entry.bufferedBytes = 0;
+    } else if (offset > 0) {
+      // Copy remaining tail out of potentially huge slab so the old slab can be GC'd.
+      const rem = Buffer.from(buf.subarray(offset));
+      entry.chunks = [rem];
+      entry.bufferedBytes = rem.length;
+    } else {
+      entry.chunks = [buf];
+      entry.bufferedBytes = buf.length;
     }
   });
   socket.on('close', () => {
     const entry = agents.get(agentName);
     if (entry && entry.socket === socket) {
       agents.delete(agentName);
+      rejectPendingForAgent(agentName, 'socket closed');
       log(`agent '${agentName}' disconnected`);
       broadcastUpdate('agent', null);
     }
-  });
-  socket.on('error', () => {
-    const entry = agents.get(agentName);
-    if (entry && entry.socket === socket) agents.delete(agentName);
   });
 });
 
 if (isMainModule) {
   server.listen(PORT, HOST, () => {
-    // A pidfile left behind by a dead process means the previous relay never ran its
-    // clean shutdown - it was killed (`relay stop` removes the pidfile itself).
     const previous = readPidfile(PORT);
     if (previous && previous.pid !== process.pid && !pidAlive(previous.pid)) recordRelayEvent(PORT, { kind: 'unclean-exit', pid: previous.pid, startedAt: previous.startedAt ?? null });
     writePidfile(PORT);
-    // Tracked in the same leaked-relay registry the test harness uses, so a relay started outside
-    // any test run (a hand-run `node relay.mjs`, or one autostarted by the CLI) is also found and
-    // cleaned up if it is ever orphaned - see relay-control.mjs's own comment.
     registerRelay({ pid: process.pid, port: PORT, dir: null, startedAt: new Date().toISOString() });
     reapLeakedRelays();
-    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { removePidfile(PORT); unregisterRelay(process.pid, null); process.exit(0); });
+    const gracefulExit = () => {
+      removePidfile(PORT);
+      unregisterRelay(process.pid, null);
+      try { dbApi.closeDb(); } catch { /* best effort */ }
+      process.exit(0);
+    };
+    for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, gracefulExit);
     process.on('exit', () => { removePidfile(PORT); unregisterRelay(process.pid, null); });
-    // sample the storage-dedup total once a day-ish even if nobody asks for a report
-    // host-resource trend sample (dirs / MB / orphans), at most one per 10 min across processes
     if (process.env.WEBSCOUT_NO_HOST_SCAN !== '1') { hostHealth.getHostHealth().catch(() => {}); setInterval(() => hostHealth.getHostHealth({ force: true }).catch(() => {}), 10 * 60 * 1000).unref(); }
     setInterval(() => { try { dbApi.snapshotSavings('storage', dbApi.getTokenSavingsReport().byKind.storage.bytesSaved); } catch { /* best effort */ } }, 6 * 3600 * 1000).unref();
     log(`listening on http://${HOST}:${PORT} (bound to localhost only)`);

@@ -20,16 +20,17 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// WEBSCOUT_REPAIR_CONFIG_PATH override - same convention as db.mjs's
-// WEBSCOUT_DB_PATH, lets a test point this at a throwaway file instead of
-// the real self-repair-config.json.
-const CONFIG_PATH = process.env.WEBSCOUT_REPAIR_CONFIG_PATH || path.join(__dirname, 'self-repair-config.json');
+// WEBSCOUT_REPAIR_CONFIG_PATH override - resolved lazily so tests or callers can
+// redirect it without racing static ESM import hoisting.
+function configPath() {
+  return process.env.WEBSCOUT_REPAIR_CONFIG_PATH || path.join(__dirname, 'self-repair-config.json');
+}
 const DEFAULT_SCOPE_DIR = 'examples/self-repair-demo';
 const DEFAULT_CONFIG = { enabled: false, scopeDir: DEFAULT_SCOPE_DIR, history: [] };
 
 function readConfigFile() {
   try {
-    const raw = fs.readFileSync(CONFIG_PATH, 'utf8');
+    const raw = fs.readFileSync(configPath(), 'utf8');
     const parsed = JSON.parse(raw);
     return { ...DEFAULT_CONFIG, ...parsed, history: Array.isArray(parsed.history) ? parsed.history : [] };
   } catch {
@@ -39,8 +40,22 @@ function readConfigFile() {
   }
 }
 
+const MAX_HISTORY = 500;
+
+function writeFileAtomic(filePath, content) {
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    fs.writeSync(fd, content, 0, 'utf8');
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, filePath);
+}
+
 function writeConfigFile(config) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2), 'utf8');
+  writeFileAtomic(configPath(), JSON.stringify(config, null, 2));
 }
 
 // Public shape omits the raw history array (callers use getConfigHistory for
@@ -65,7 +80,7 @@ export function isEnabled() {
 export function setEnabled(enabled, { by } = {}) {
   const config = readConfigFile();
   config.enabled = !!enabled;
-  config.history = [...config.history, { enabled: config.enabled, by: by || 'unknown', at: new Date().toISOString() }];
+  config.history = [...config.history, { enabled: config.enabled, by: by || 'unknown', at: new Date().toISOString() }].slice(-MAX_HISTORY);
   writeConfigFile(config);
   return getConfig();
 }
@@ -82,13 +97,28 @@ function sha256(text) {
 export function resolveScopedPath(file) {
   if (typeof file !== 'string' || !file) throw new Error('repair patch refused: file is required');
   const config = readConfigFile();
-  const scopeRoot = path.resolve(__dirname, config.scopeDir);
-  const target = path.resolve(__dirname, file);
-  const withSep = scopeRoot.endsWith(path.sep) ? scopeRoot : scopeRoot + path.sep;
-  if (target !== scopeRoot && !target.startsWith(withSep)) {
+  const rawScope = path.resolve(__dirname, config.scopeDir);
+  let scopeRoot;
+  try { scopeRoot = fs.realpathSync(rawScope); } catch { scopeRoot = rawScope; }
+  const rawTarget = path.resolve(__dirname, file);
+  const withSep = (p) => (p.endsWith(path.sep) ? p : p + path.sep);
+  if (rawTarget === rawScope || !rawTarget.startsWith(withSep(rawScope))) {
     throw new Error(`repair patch refused: "${file}" resolves outside the configured scope (${config.scopeDir}) - the self-repair loop can only touch its own example app`);
   }
-  return target;
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(rawTarget);
+  } catch (err) {
+    if (err?.code === 'ENOENT') throw new Error(`repair patch refused: "${file}" does not exist under the configured scope`);
+    throw new Error(`repair patch refused: cannot resolve "${file}": ${err?.message || err}`);
+  }
+  if (realTarget === scopeRoot || !realTarget.startsWith(withSep(scopeRoot))) {
+    throw new Error(`repair patch refused: "${file}" resolves outside the configured scope (${config.scopeDir}) via symlink - the self-repair loop can only touch its own example app`);
+  }
+  if (fs.statSync(realTarget).isDirectory()) {
+    throw new Error(`repair patch refused: "${file}" is a directory, not a file`);
+  }
+  return realTarget;
 }
 
 export function applyPatch({ file, find, replace }) {
@@ -105,7 +135,8 @@ export function applyPatch({ file, find, replace }) {
   const occurrences = before.split(find).length - 1;
   if (occurrences === 0) throw new Error(`repair patch refused: the given "find" text was not found in ${file}`);
   if (occurrences > 1) throw new Error(`repair patch refused: the given "find" text matches ${occurrences} places in ${file} - narrow it to exactly one match`);
-  const after = before.replace(find, replace);
-  fs.writeFileSync(target, after, 'utf8');
+  // Function replacer guarantees literal replacement (never interprets $&, $$, $1, etc.).
+  const after = before.replace(find, () => replace);
+  writeFileAtomic(target, after);
   return { file, beforeHash: sha256(before), afterHash: sha256(after) };
 }

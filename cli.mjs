@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import {
-  request, BASE, HOST, PORT, netHistory, consoleHistory, verityHistory, pageFresh, buildVerityScenarioStub, runSuite, dbVersionCheck, waitForReconnect, snapshotSince, ensureFreshRelayForNewSession,
+  request, BASE, HOST, PORT, netHistory, consoleHistory, verityHistory, pageFresh, checkFreshFiles, buildVerityScenarioStub, runSuite, dbVersionCheck, waitForReconnect, snapshotSince, ensureFreshRelayForNewSession,
   manifestPath, readManifest, writeManifest,
 } from './client.mjs';
 import { validateArgs, findMsysMangledArgs, findSpec } from './cli-spec.mjs';
@@ -270,7 +270,10 @@ async function handleSession(sub, rawArgs) {
       if (!health.active_session) throw new Error('no active session to end');
       id = health.active_session.id;
     }
-    const ended = await request('POST', `/sessions/${id}/end`, applySuggestionsFlag ? { applySuggestions: true } : undefined);
+    const ended = await request('POST', `/sessions/${id}/end`, {
+      ...(applySuggestionsFlag ? { applySuggestions: true } : {}),
+      manifestPath: manifestPath(),
+    });
     if (traceFlag) {
       try {
         const trace = await request('POST', `/sessions/${ended.id}/trace`);
@@ -299,6 +302,7 @@ async function handleSession(sub, rawArgs) {
     for (const suggestion of ended.resolveSuggestions ?? []) console.error(`NOTE: mark fixed? ${suggestion.hint} (or end with --apply-suggestions)`);
     if (ended.next?.length) console.error(`Next: ${renderSteps({ next: ended.next }, 'cli')}`);
     for (const applied of ended.appliedResolutions ?? []) console.error(`NOTE: marked fixed: ${applied.type} ${JSON.stringify(applied.selector)} (undo: friction unresolve ${applied.type} ${JSON.stringify(applied.selector)})`);
+    for (const w of ended.warnings ?? []) console.error(`WARNING: ${w}`);
     // One-line cost receipt at the natural end-of-session checkpoint -
     // catches waste the same day it happened instead of only on a later,
     // on-demand "token-report" call nobody remembered to run.
@@ -624,10 +628,12 @@ async function handleMacro(sub, rawArgs) {
     let fromStep;
     let confirm;
     let full;
+    let bisect;
     ({ args, value: continueOnError } = extractBooleanFlag(args, '--continue-on-error'));
     ({ args, value: fromStep } = extractFlag(args, '--from-step'));
     ({ args, value: confirm } = extractBooleanFlag(args, '--confirm'));
     ({ args, value: full } = extractBooleanFlag(args, '--full'));
+    ({ args, value: bisect } = extractBooleanFlag(args, '--bisect'));
     const id = args[0];
     if (!id) throw new Error('macro run requires an id');
     try {
@@ -641,7 +647,7 @@ async function handleMacro(sub, rawArgs) {
       const compactNote = macro.compacted_steps_removed ? ` (${macro.compacted_steps_removed} duplicate step(s) already compacted out at record time)` : '';
       console.error(`NOTE: estimated cost of this replay ~${estTokens} tokens across ${macro.steps.length} step(s)${compactNote} (historical per-type averages - see "token-report").`);
     } catch { /* best-effort estimate only, never block the run */ }
-    const result = await request('POST', `/macros/${id}/run`, { continueOnError, confirm, full, fromStep: fromStep !== undefined ? Number(fromStep) : undefined });
+    const result = await request('POST', `/macros/${id}/run`, { agent: agentFlag, continueOnError, confirm, full, ...(bisect ? { bisect: true } : {}), fromStep: fromStep !== undefined ? Number(fromStep) : undefined });
     // riskPreview is the whole macro's risk shape, computed BEFORE any step ran (riskiest
     // first) - printed ahead of printResult's per-step output so it reads as a preview, not
     // a recap of what just happened. Omitted server-side entirely for a macro with no risky
@@ -807,6 +813,7 @@ async function handleRepair(sub, rawArgs) {
     ({ args, value: verboseFlag } = extractBooleanFlag(args, '--verbose'));
     if (!storesFlag || !typeFlag) throw new Error('repair verify requires --stores and --type (same shape as "crv run")');
     const result = await request('POST', '/repair/verify', {
+      agent: agentFlag,
       stores: storesFlag.split(',').map((s) => s.trim()).filter(Boolean),
       type: typeFlag,
       params: paramsFlag ? JSON.parse(paramsFlag) : {},
@@ -814,6 +821,8 @@ async function handleRepair(sub, rawArgs) {
       patchActionId: patchActionIdFlag !== undefined ? Number(patchActionIdFlag) : undefined,
       samples: samplesFlag !== undefined ? Number(samplesFlag) : undefined,
       allowExtra: allowExtraFlag, verbose: verboseFlag,
+      ...(ackRiskFlag ? { ackRisk: true } : {}),
+      ...(tryRecoveryFlag ? { tryRecovery: true } : {}),
     });
     printResult(result);
     // Same exit-code convention as macro run / session assert: a failing
@@ -1265,14 +1274,15 @@ async function main() {
     }
     if (rest[0] !== 'promote') throw new Error('known-issues supports: review | renew <id> --review-by YYYY-MM-DD [--confirm] | retire <id> [--confirm] | promote <candidateId> --remediation "..." [--description "..."] [--signature "..."] [--review-by YYYY-MM-DD] [--confirm] | export [--out <file>] | import <file> [--confirm]');
     let kargs = rest.slice(1);
-    let remediation; let description; let signature; let confirm; let reviewBy;
+    let remediation; let description; let signature; let confirm; let reviewBy; let withRetry;
     ({ args: kargs, value: reviewBy } = extractFlag(kargs, '--review-by'));
     ({ args: kargs, value: remediation } = extractFlag(kargs, '--remediation'));
     ({ args: kargs, value: description } = extractFlag(kargs, '--description'));
     ({ args: kargs, value: signature } = extractFlag(kargs, '--signature'));
     ({ args: kargs, value: confirm } = extractBooleanFlag(kargs, '--confirm'));
+    ({ args: kargs, value: withRetry } = extractBooleanFlag(kargs, '--with-retry'));
     if (!kargs[0]) throw new Error('known-issues promote requires <candidateId> (from "analytics" -> knownIssueCandidates[].draft.id)');
-    printResult(await request('POST', '/known-issues/promote', { id: kargs[0], remediation, description, signature, reviewBy, confirm: confirm === true }));
+    printResult(await request('POST', '/known-issues/promote', { id: kargs[0], remediation, description, signature, reviewBy, ...(withRetry ? { withRetry: true } : {}), confirm: confirm === true }));
     return;
   }
 
@@ -1461,9 +1471,15 @@ async function main() {
   let typeValue;
   let paramsValue;
   let planValue;
+  let witnessValue;
+  let toExpectValue;
+  let checkFreshValue;
   ({ args, value: typeValue } = extractFlag(args, '--type'));
   ({ args, value: paramsValue } = extractFlag(args, '--params'));
   ({ args, value: planValue } = extractFlag(args, '--plan'));
+  ({ args, value: witnessValue } = extractFlag(args, '--witness'));
+  ({ args, value: toExpectValue } = extractBooleanFlag(args, '--to-expect'));
+  ({ args, value: checkFreshValue } = extractBooleanFlag(args, '--check-fresh'));
   // "crv seed"/"crv cleanup": the manifest file that tracks synthetic row ids across
   // separate CLI invocations - see the crv.seed/crv.cleanup entries below.
   let manifestValue;
@@ -1706,8 +1722,8 @@ async function main() {
         }
         return request('POST', '/state/snapshot', { agent: agentFlag, stores, golden: goldenValue, where: whereValue ? JSON.parse(whereValue) : undefined });
       },
-      diff: () => request('POST', '/state/diff', { idA: Number(subArgs[0]), idB: Number(subArgs[1]) }),
-      'diff-golden': () => request('POST', '/state/diff', { golden: subArgs[0], idB: Number(subArgs[1]) }),
+      diff: () => request('POST', '/state/diff', { idA: Number(subArgs[0]), idB: Number(subArgs[1]), ...(toExpectValue ? { toExpect: true } : {}) }),
+      'diff-golden': () => request('POST', '/state/diff', { golden: subArgs[0], idB: Number(subArgs[1]), ...(toExpectValue ? { toExpect: true } : {}) }),
       // The verify half of baseline -> action -> verify in one call: re-snapshot the
       // baseline's stores, diff, check --expect, print pass/fail plus rows only for
       // what failed. Baseline = an id, a golden name, or the session's newest snapshot.
@@ -1749,8 +1765,10 @@ async function main() {
       run: () => request('POST', '/crv/run', {
         agent: agentFlag, stores: csv(storesValue), type: typeValue, params: paramsValue ? JSON.parse(paramsValue) : {},
         expect: expectFileValue ? fs.readFileSync(expectFileValue, 'utf8') : expectValue,
+        witness: witnessValue ? JSON.parse(witnessValue) : undefined,
         allowExtra: allowExtraValue || undefined, verbose: verboseValue || undefined, samples: samplesValue !== undefined ? Number(samplesValue) : undefined,
         ...(ackRiskFlag ? { ackRisk: true } : {}),
+        ...(tryRecoveryFlag ? { tryRecovery: true } : {}),
       }),
       // One call replacing the four hand-run before every CRV pass ("status" +
       // "db version-check" + "dom query" + "idb list") - see relay.mjs's own
@@ -1758,7 +1776,17 @@ async function main() {
       // positional convention as every dom.* command (domSelector above).
       // --plan '[{"type":"dom.click","params":{"selector":"#save"}}, ...]' also checks each step against what
       // friction awareness already knows, before any of them runs (result.planRisk).
-      preflight: () => request('POST', '/crv/preflight', { agent: agentFlag, stores: csv(storesValue), selector: domSelector || undefined, plan: planValue ? JSON.parse(planValue) : undefined }),
+      preflight: async () => {
+        const report = await request('POST', '/crv/preflight', { agent: agentFlag, stores: csv(storesValue), selector: domSelector || undefined, plan: planValue ? JSON.parse(planValue) : undefined });
+        if (checkFreshValue && report.connected && !report.agentStale) {
+          report.freshness = await checkFreshFiles({ agent: agentFlag });
+          if (report.freshness.staleCount > 0) {
+            report.warnings = [...(report.warnings ?? []), `${report.freshness.staleCount} modified asset(s) are stale in the tab: ${report.freshness.stale.join(', ')}`];
+            report.ok = false;
+          }
+        }
+        return report;
+      },
       // Wraps "idb put-many" (same store/rows shape) but also records every
       // stored row's real key into the manifest (see manifestPath above) -
       // replaces hand-tracking ids across a session's separate "idb put"

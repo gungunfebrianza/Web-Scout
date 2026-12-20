@@ -1371,17 +1371,14 @@ let wasteDismissedFor = null; // remembers which top-cost TYPE was dismissed, so
 // re-fetching the same expanded row's heavy payload on every collapse/
 // re-expand within a session. Cleared on session switch (see below) so it
 // can't grow across an entire dashboard lifetime.
+const DETAIL_CACHE_MAX = 25;
+function lruSet(map, key, value, max = DETAIL_CACHE_MAX) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
 let actionDetailCache = new Map();
-// Rendered detail-row HTML per action id - an action row in this table is
-// always already finished (pending/in-flight rows live in pendingActions,
-// a separate map), so its detail HTML is immutable and safe to cache
-// forever within a session instead of re-stringifying+re-escaping the same
-// params/result JSON on every reopen.
 let renderedDetailHtmlCache = new Map();
-// In-flight action rows, keyed by `${type}:${startedAt}:${agentName}` -
-// added on the relay's 'action_start' SSE push, cleared on the next full
-// 'action' refresh for the same session (which will already include the
-// now-finished row). See tools/web-scout/relay.mjs withLoggedAction.
 const pendingActions = new Map();
 
 // Coalesces bursty callers (an SSE push per finished action, PLUS the 3s
@@ -1433,7 +1430,8 @@ function levelAccentClass(level) {
   return '';
 }
 function methodAccentClass(method) {
-  return 'method-accent-' + String(method || '').toLowerCase();
+  const clean = String(method || '').toLowerCase().replace(/[^a-z]/g, '');
+  return clean ? 'method-accent-' + clean : '';
 }
 
 async function api(method, path, body) {
@@ -1689,7 +1687,7 @@ function renderDbVersionBanner(drift) {
   if (!drift || !drift.checked || !drift.drift) { el('dbVersionBanner').hidden = true; return; }
   const key = `${drift.sourceVersion}:${drift.liveVersion}`;
   if (dbVersionDismissedFor === key) { el('dbVersionBanner').hidden = true; return; }
-  el('dbVersionText').innerHTML = `Connected tab's live IndexedDB version is <strong>${drift.liveVersion}</strong> but <code>js/db.js</code>'s own <code>DB_VERSION</code> is <strong>${drift.sourceVersion}</strong> - the tab has not re-opened the DB since a migration bump. Run <code>page reload</code> (or <code>page reload --hard</code>) before trusting any new-store check.`;
+  el('dbVersionText').innerHTML = `Connected tab's live IndexedDB version is <strong>${esc(drift.liveVersion)}</strong> but <code>js/db.js</code>'s own <code>DB_VERSION</code> is <strong>${esc(drift.sourceVersion)}</strong> - the tab has not re-opened the DB since a migration bump. Run <code>page reload</code> (or <code>page reload --hard</code>) before trusting any new-store check.`;
   el('dbVersionBanner').hidden = false;
 }
 
@@ -1805,7 +1803,7 @@ function renderStatStrip() {
     <div class="hud-tile" data-hint="Console messages logged at error/uncaught/unhandledrejection level."><div class="hud-tile-label">Console errors</div><div class="hud-tile-value">${s.consoleErrors}</div></div>
     <div class="hud-tile" data-hint="Network requests captured this session."><div class="hud-tile-label">Net calls</div><div class="hud-tile-value">${s.netCalls}</div></div>
     <div class="hud-tile" data-hint="Browser agents currently connected to the relay."><div class="hud-tile-label">Agents</div><div class="hud-tile-value">${s.agentsConnected}</div></div>
-    <div class="hud-tile ${tokenBand ? `hud-tile-${tokenBand}` : ''}" data-hint="${tokenHint}">${tokenTileBody}</div>
+    <div class="hud-tile ${tokenBand ? `hud-tile-${tokenBand}` : ''}" data-hint="${esc(tokenHint)}">${tokenTileBody}</div>
     <div class="hud-tile ${wasteBand ? `hud-tile-${wasteBand}` : ''}" data-hint="${esc(wasteHint)}"><div class="hud-tile-label">Waste</div><div class="hud-tile-value">${wasteValue}</div></div>`;
 }
 
@@ -1925,7 +1923,12 @@ function renderPendingRows(tbody) {
     tr.innerHTML = `<td>${fmtTime(p.startedAt)}</td><td>${agentChipHtml(p.agentName)}</td><td>${esc(p.type)}</td>${showWhy ? '<td class="col-why"></td>' : ''}<td><span class="spinner"></span>running...</td><td>${elapsed}s</td>`;
     tbody.insertBefore(tr, tbody.firstChild);
   }
-  if (!pendingTickTimer) pendingTickTimer = setInterval(() => { if (pendingActions.size) tickPendingRows(); }, 500);
+  if (!pendingTickTimer && pendingActions.size) {
+    pendingTickTimer = setInterval(() => {
+      if (pendingActions.size) tickPendingRows();
+      else { clearInterval(pendingTickTimer); pendingTickTimer = null; }
+    }, 500);
+  }
 }
 
 // Caps how many rows actually get built/attached - the action log only
@@ -1961,16 +1964,16 @@ async function actionDetailHtml(a) {
   // response - fetch the one untouched row lazily, only on expand,
   // instead of every row paying for its full payload on every refresh.
   let full = a;
-  if (a.result?.redacted) full = actionDetailCache.get(a.id) ?? await api('GET', `/sessions/${currentSessionId}/actions/${a.id}`).then((r) => { actionDetailCache.set(a.id, r); return r; });
-  // Screenshots render as an inline thumbnail instead of dumping their
-  // (large) base64 data URL into a <pre> block.
-  const resultHtml = (full.type === 'dom.screenshot' && full.ok && full.result?.dataUrl)
-    ? `<img src="${esc(full.result.dataUrl)}" alt="screenshot" style="max-width:480px;border:1px solid var(--border-hud);border-radius:4px;display:block;margin-top:4px;"><div class="muted">${full.result.width}x${full.result.height}</div>`
+  if (a.result?.redacted) full = actionDetailCache.get(a.id) ?? await api('GET', `/sessions/${currentSessionId}/actions/${a.id}`).then((r) => { lruSet(actionDetailCache, a.id, r); return r; });
+  const isSafeScreenshotUrl = typeof full.result?.dataUrl === 'string' && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(full.result.dataUrl);
+  const resultHtml = (full.type === 'dom.screenshot' && full.ok && isSafeScreenshotUrl)
+    ? `<img src="${esc(full.result.dataUrl)}" alt="screenshot" style="max-width:480px;border:1px solid var(--border-hud);border-radius:4px;display:block;margin-top:4px;"><div class="muted">${esc(full.result.width)}x${esc(full.result.height)}</div>`
     : `<pre>${esc(full.ok ? JSON.stringify(full.result, null, 2) : full.error)}</pre>`;
   const btn = (act, label) => `<button type="button" data-act="${act}" data-id="${a.id}">${label}</button>`;
-  const toolbar = `<div class="detail-actions">${actionToCli(full) ? btn('copy-cli', 'Copy CLI') : ''}${btn('copy-params', 'Copy params')}${full.type === 'dom.screenshot' ? '' : btn('copy-result', full.ok ? 'Copy result' : 'Copy error')}${full.ok ? '' : btn('explain', 'Explain failure (Ask AI)') + '<span class="act-explain-status"></span>'}</div>`;
+  const isCrvAction = /^(dom\.(click|clickWait|fill|drag)|idb\.(put|putMany|patch|delete|deleteMany|clear)|eval)$/.test(full.type);
+  const toolbar = `<div class="detail-actions">${actionToCli(full) ? btn('copy-cli', 'Copy CLI') : ''}${isCrvAction ? btn('copy-crv', 'Copy as crv run') : ''}${btn('copy-params', 'Copy params')}${full.type === 'dom.screenshot' ? '' : btn('copy-result', full.ok ? 'Copy result' : 'Copy error')}${full.ok ? '' : btn('explain', 'Explain failure (Ask AI)') + '<span class="act-explain-status"></span>'}</div>`;
   const html = `${toolbar}<strong>params</strong><pre>${esc(JSON.stringify(full.params, null, 2))}</pre><strong>${full.ok ? 'result' : 'error'}</strong>${resultHtml}`;
-  renderedDetailHtmlCache.set(a.id, html);
+  lruSet(renderedDetailHtmlCache, a.id, html);
   return html;
 }
 
@@ -2894,7 +2897,7 @@ function renderNet(entries) {
   body.innerHTML = rows.map((n) => {
     const ms = netDurationMs(n);
     const slow = ms !== null && ms >= settings.netSlowMs;
-    return `<tr><td class="${methodAccentClass(n.method)}">${fmtTime(n.occurred_at)}</td><td>${esc(n.agent_name)}</td><td>${esc(n.via)}</td><td>${esc(n.method)}</td><td>${esc(n.url)}</td><td>${n.status ?? (n.error ? `ERR: ${esc(n.error)}` : '')}</td><td class="${slow ? 'net-slow' : ''}">${fmtDuration(ms)}</td></tr>`;
+    return `<tr><td class="${methodAccentClass(n.method)}">${fmtTime(n.occurred_at)}</td><td>${esc(n.agent_name)}</td><td>${esc(n.via)}</td><td>${esc(n.method)}</td><td>${esc(n.url)}</td><td>${n.status != null ? esc(n.status) : (n.error ? `ERR: ${esc(n.error)}` : '')}</td><td class="${slow ? 'net-slow' : ''}">${fmtDuration(ms)}</td></tr>`;
   }).join('');
   renderNetLatencyStrip(entries);
   renderNetWaterfall(entries);
@@ -3063,25 +3066,28 @@ function renderVerityRuns(runs) {
   }
 }
 
-async function refreshVerityRuns() { if (currentSessionId) renderVerityRuns(await api('GET', `/sessions/${currentSessionId}/verity-runs`)); }
-
-async function refreshMacros() {
+let lastMacrosFp = null;
+async function refreshMacros({ force = false } = {}) {
   const macros = await api('GET', '/macros?risk=1&health=1');
   lastMacros = macros;
   el('macrosEmpty').hidden = macros.length > 0;
   const body = document.querySelector('#macrosTable tbody');
+  const fp = JSON.stringify(macros.map((m) => [m.id, m.name, m.steps.length, m.steps_cost_est, m.risk?.riskySteps, m.health?.lastRun?.at, m.health?.lastRun?.ok, m.health?.lastRun?.failedStep?.step]));
+  // Preserve open macro step inspector when nothing changed on the 3s poll.
+  if (!force && fp === lastMacrosFp && body.querySelector('tr.detail-row')) return;
+  if (!force && fp === lastMacrosFp) return;
+  lastMacrosFp = fp;
   body.innerHTML = '';
   for (const m of macros) {
     const tr = document.createElement('tr');
     tr.className = 'expandable';
-    // The relay's own record of the last replay (any caller, any session) wins over this tab's memory of the ones it started.
     const lastRunAt = Date.parse(m.health?.lastRun?.at) || macroLastRun.get(m.id);
     const lastFail = m.health?.lastRun && !m.health.lastRun.ok ? m.health.lastRun.failedStep : null;
-    const lastRunText = lastRunAt ? `${fmtUptime(Date.now() - lastRunAt)} ago${m.health?.lastRun ? (m.health.lastRun.ok ? ' - ok' : ` - failed at step ${lastFail?.step ?? '?'}`) : ''}` : 'n/a';
+    const lastRunText = lastRunAt ? `${fmtUptime(Date.now() - lastRunAt)} ago${m.health?.lastRun ? (m.health.lastRun.ok ? ' - ok' : ` - failed at step ${esc(lastFail?.step ?? '?')}`) : ''}` : 'n/a';
     const estCostText = Number.isFinite(m.steps_cost_est) ? `~${m.steps_cost_est}tok` : 'n/a';
     const compactedTotal = (m.compacted_steps_removed || 0) + (m.templated_steps_removed || 0);
     const compactedText = compactedTotal ? `${compactedTotal}` : '-';
-    tr.innerHTML = `<td>${m.id}</td><td>${esc(m.name)}</td><td>${m.steps.length}</td><td class="muted">${estCostText}</td><td class="muted">${compactedText}</td><td>${m.source_session_id ?? ''}</td><td>${fmtTime(m.created_at)}</td><td class="muted" title="${m.risk?.worst ? esc(`worst: step ${m.risk.worst.stepIndex} ${m.risk.worst.selector} (failed ${m.risk.worst.failCount}x)`) : ''}">${m.risk?.riskySteps ? `${m.risk.riskySteps} risky` : '-'}</td><td class="muted">${lastRunText}</td><td><button class="runMacroBtn">Run</button> <button class="delMacroBtn">Delete</button></td>`;
+    tr.innerHTML = `<td>${esc(m.id)}</td><td>${esc(m.name)}</td><td>${m.steps.length}</td><td class="muted">${estCostText}</td><td class="muted">${compactedText}</td><td>${esc(m.source_session_id ?? '')}</td><td>${fmtTime(m.created_at)}</td><td class="muted" title="${m.risk?.worst ? esc(`worst: step ${m.risk.worst.stepIndex} ${m.risk.worst.selector} (failed ${m.risk.worst.failCount}x)`) : ''}">${m.risk?.riskySteps ? `${m.risk.riskySteps} risky` : '-'}</td><td class="muted">${lastRunText}</td><td><button class="runMacroBtn">Run</button> <button class="delMacroBtn">Delete</button></td>`;
     tr.querySelector('.runMacroBtn').addEventListener('click', async (e) => {
       e.stopPropagation();
       try {
@@ -3096,7 +3102,7 @@ async function refreshMacros() {
       e.stopPropagation();
       if (!confirm(`Delete macro "${m.name}"?`)) return;
       await api('DELETE', `/macros/${m.id}`);
-      await refreshMacros();
+      await refreshMacros({ force: true });
     });
     tr.addEventListener('click', () => {
       const existing = tr.nextElementSibling;
@@ -3177,7 +3183,8 @@ function showSkeletonRows(tableId, rows) {
 async function refreshActions() {
   if (!currentSessionId) return false;
   if (lastActionsFp === null) showSkeletonRows('actionsTable', 4);
-  const actions = await api('GET', `/sessions/${currentSessionId}/actions`);
+  const cap = Math.max(Number(settings.actionsRenderCap) || 500, 500);
+  const actions = await api('GET', `/sessions/${currentSessionId}/actions?limit=${cap}`);
   if (actionsPaused && lastActionsFp !== null) {
     pausedLatest = actions;
     updatePausePill();
@@ -3770,7 +3777,7 @@ function seqMsgSvg(m, i, xOf) {
   const dir = xa < xp ? 1 : -1;
   const label = `${m.type}${m.target ? ` ${clip(m.target, 22)}` : ''}`;
   const ret = m.ok ? esc(fmtDur(m.ms)) : 'FAILED';
-  const tip = `#${m.id} ${m.agent} -> page: ${esc(label)} - ${m.ok ? `ok, ${esc(fmtDur(m.ms))}` : `FAILED${m.error ? `: ${esc(clip(m.error, 60))}` : ''}`}${m.why ? ` - why: ${esc(m.why)}` : ''}`;
+  const tip = `#${m.id} ${esc(m.agent)} -> page: ${esc(label)} - ${m.ok ? `ok, ${esc(fmtDur(m.ms))}` : `FAILED${m.error ? `: ${esc(clip(m.error, 60))}` : ''}`}${m.why ? ` - why: ${esc(m.why)}` : ''}`;
   return `<g class="seq-msg${m.ok ? '' : ' fail'}" data-id="${m.id}">
     <line class="seq-arrow" x1="${xa}" y1="${forwardY}" x2="${xp - dir * 6}" y2="${forwardY}" marker-end="url(#seqArrow)"/>
     <line class="seq-return" x1="${xp}" y1="${returnY}" x2="${xa + dir * 6}" y2="${returnY}" marker-end="url(#seqArrowMuted)"/>
@@ -3869,6 +3876,7 @@ function renderRouteMachine() {
     const reveal = n.actionIds?.length ? ` data-reveal="${n.actionIds[n.actionIds.length - 1]}"` : '';
     parts.push(`<g class="${cls}"${reveal} transform="translate(${x},${g.T})"><rect class="rm-box" width="${RM.nodeW}" height="${RM.nodeH}" rx="3"/><text class="rm-title" x="8" y="18">${esc(clip(n.route, 20))}</text><text class="rm-sub" x="8" y="33">visited ${n.visits}&times;</text>${n.id === m.current ? `<text class="rm-sub" x="${RM.nodeW - 8}" y="18" text-anchor="end" style="fill:var(--accent-predator)">NOW</text>` : ''}<title>${esc(tip)}</title></g>`);
   });
+  parts.push('</svg>');
   body.innerHTML = parts.join('');
   el('routeMachineStats').innerHTML = [
     `<span><b>${m.stats.routes}</b> distinct page(s)</span>`, `<span><b>${m.stats.navigations}</b> navigation(s)</span>`,
@@ -3979,6 +3987,8 @@ async function refreshSessionDetail() {
     actionDetailCache = new Map();
     renderedDetailHtmlCache = new Map();
     expandedActionIds.clear();
+    expandedGroupIds.clear();
+    pendingActions.clear();
     if (actionsPaused) { actionsPaused = false; pausedLatest = null; el('actionsPauseBtn').textContent = 'Pause live'; el('actionsNewPill').hidden = true; }
     kbdFocusKey = null;
     panelsResetForSession();
@@ -4133,8 +4143,9 @@ const frictionFormOpen = () => Boolean(el('frictionDetail')?.querySelector('deta
 // Filter + sort run on the relay (GET /friction/targets), the same call `friction targets` makes from the CLI and
 // MCP, so the three views of "the ranked list" cannot differ. The controls are static markup so typing is never
 // interrupted by a refresh re-rendering the table.
+const debouncedFrictionFilter = debounce(() => { if (lastAnalyticsData) renderFrictionDetail(lastAnalyticsData, { force: true }); }, 200);
 for (const id of ['frictionFilter', 'frictionSort']) {
-  el(id)?.addEventListener('input', () => { if (lastAnalyticsData) renderFrictionDetail(lastAnalyticsData, { force: true }); });
+  el(id)?.addEventListener('input', debouncedFrictionFilter);
 }
 
 // "Marked fixed" with a way back: the undo button lives for a few seconds so a mis-click is one more click.
@@ -4314,7 +4325,7 @@ async function renderFrictionRegressions() {
     const out = await api('GET', '/friction/regressions');
     if (!out.count) { box.innerHTML = ''; return; }
     const between = (r) => (r.changedBetween === null || r.changedBetween === undefined ? '' : r.changedBetween.length ? ` <small>- committed since the fix: ${r.changedBetween.slice(0, 3).map((c) => `${esc(c.hash)} ${esc(c.subject)}`).join('; ')}</small>` : ' <small>- nothing was committed between the fix and the relapse (look at data or environment)</small>');
-    const items = out.relapses.slice(0, 6).map((r) => `<li>${esc(r.summary)}${between(r)} <button class="friction-act" data-friction-act="explain" data-type="${esc(r.type)}" data-target="${esc(r.selector)}" data-kind="${/^idb./.test(r.type) ? 'store' : 'selector'}">why</button>${(r.next || []).map((c) => ` <button class="friction-act" data-friction-act="step-run" data-http="${esc(c.http)}" data-body="${esc(JSON.stringify(c.body || {}))}" title="${esc(c.cli)}">${esc(c.label)}</button>`).join('')}</li>`).join('');
+    const items = out.relapses.slice(0, 6).map((r) => `<li>${esc(r.summary)}${between(r)} <button class="friction-act" data-friction-act="explain" data-type="${esc(r.type)}" data-target="${esc(r.selector)}" data-kind="${/^idb\./.test(r.type) ? 'store' : 'selector'}">why</button>${(r.next || []).map((c) => ` <button class="friction-act" data-friction-act="step-run" data-http="${esc(c.http)}" data-body="${esc(JSON.stringify(c.body || {}))}" title="${esc(c.cli)}">${esc(c.label)}</button>`).join('')}</li>`).join('');
     box.innerHTML = `<h3>Declared fixed, failing again (${out.count})</h3><ul>${items}</ul>`;
   } catch { /* best-effort */ }
 }
@@ -4374,9 +4385,11 @@ async function frictionToolAction(btn) {
   } else if (act === 'state-export') {
     const state = await api('GET', '/friction/export');
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }));
+    a.href = url;
     a.download = 'friction-state.export.json';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     showPre('stateOut', `exported ${state.resolutions.length} resolution(s) and ${state.snoozes.length} snooze(s)`);
   } else if (act === 'state-import-preview' || act === 'state-import-apply') {
     const file = el('stateFile').files[0];
@@ -4391,9 +4404,11 @@ async function frictionToolAction(btn) {
   } else if (act === 'issues-export') {
     const reg = await api('GET', '/known-issues');
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(reg.entries, null, 2)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify(reg.entries, null, 2)], { type: 'application/json' }));
+    a.href = url;
     a.download = 'known-issues.export.json';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     showPre('issuesOut', `exported ${reg.entries.length} entr${reg.entries.length === 1 ? 'y' : 'ies'} from ${reg.file}`);
   } else if (act === 'issues-import-preview' || act === 'issues-import-apply') {
     const file = el('issuesFile').files[0];
@@ -4629,11 +4644,11 @@ function renderRepairLedger() {
     const resultText = r.type === 'fs.patch'
       ? (r.ok ? 'applied' : `refused: ${esc(clip(r.error || '', 60))}`)
       : (r.pass === true ? 'PASS' : r.pass === false ? 'FAIL' : (r.ok ? '-' : `error: ${esc(clip(r.error || '', 60))}`));
-    const edge = r.fixesActionId != null ? `fixes #${r.fixesActionId}` : r.patchActionId != null ? `confirms #${r.patchActionId}` : '';
-    return `<tr data-session-id="${r.sessionId}" data-action-id="${r.id}" style="cursor:pointer;">
-      <td>#${r.id}</td>
-      <td title="${esc(r.goal || '')}">#${r.sessionId}</td>
-      <td>${r.type}</td>
+    const edge = r.fixesActionId != null ? `fixes #${esc(r.fixesActionId)}` : r.patchActionId != null ? `confirms #${esc(r.patchActionId)}` : '';
+    return `<tr data-session-id="${esc(r.sessionId)}" data-action-id="${esc(r.id)}" style="cursor:pointer;">
+      <td>#${esc(r.id)}</td>
+      <td title="${esc(r.goal || '')}">#${esc(r.sessionId)}</td>
+      <td>${esc(r.type)}</td>
       <td title="${esc(r.file || '')}">${esc(clip(r.file || '-', 34))}</td>
       <td class="${r.ok !== false && r.pass !== false ? '' : 'row-fail'}">${resultText}</td>
       <td>${edge}</td>
@@ -4672,8 +4687,8 @@ el('repairDiffRunBtn').addEventListener('click', async () => {
     if (d.recorded.a.length || d.recorded.b.length) {
       parts.push('<div class="sv-h3">Recorded edges (self-repair loop\'s own fixed_by/confirmed_by)</div>');
       parts.push(`<ul class="repair-edge-list">${
-        d.recorded.a.map((e) => `<li class="repair-edge-recorded">#${a}: ${repairEdgeLi(e, '')}</li>`).join('')
-        + d.recorded.b.map((e) => `<li class="repair-edge-recorded">#${b}: ${repairEdgeLi(e, '')}</li>`).join('')
+        d.recorded.a.map((e) => `<li class="repair-edge-recorded">#${a}: #${esc(e.from)} &rarr; #${esc(e.to)} <code>${esc(e.kind)}</code></li>`).join('')
+        + d.recorded.b.map((e) => `<li class="repair-edge-recorded">#${b}: #${esc(e.from)} &rarr; #${esc(e.to)} <code>${esc(e.kind)}</code></li>`).join('')
       }</ul>`);
     }
     container.innerHTML = parts.join('');
@@ -4945,7 +4960,7 @@ function renderBrowserHealth(a) {
     row('runs', `${h.launches} launched, ${h.jobContained} of ${h.closes} closed inside a Job Object, ${h.cpuSeconds} CPU-s`),
     row('leaks', h.leaks ? `${h.leaks} run(s), ${h.leakedProcesses} process(es), last ${fmtTime(h.lastLeakAt)}` : 'none'),
     row('reaped orphans', String(h.reapedProcesses)),
-    ...(h.recentLeaks || []).map((l) => row(l.script || '(inline script)', `leaked ${l.leaked} (${esc(l.mode || '?')}) ${fmtTime(l.at)}`, l.profile || '')),
+    ...(h.recentLeaks || []).map((l) => row(l.script || '(inline script)', `leaked ${esc(l.leaked)} (${esc(l.mode || '?')}) ${fmtTime(l.at)}`, l.profile || '')),
     ...(h.byScript || []).slice(0, 5).map((s) => row(s.script || '(inline script)', `${s.runs} run(s), ${s.cpuSeconds} CPU-s${s.leakedProcesses ? `, ${s.leakedProcesses} leaked` : ''}`)),
   ].join('');
 }
@@ -5045,7 +5060,15 @@ function syncBannerStack() {
   }
 }
 
-async function refreshAll() {
+let refreshAllInFlight = false;
+let sseConnected = false;
+let lastPollAt = 0;
+async function refreshAll({ fromPoll = false } = {}) {
+  if (fromPoll && document.hidden) return;
+  if (fromPoll && sseConnected && Date.now() - lastPollAt < Math.max(settings.pollIntervalMs * 4, 12000)) return;
+  if (refreshAllInFlight) return;
+  refreshAllInFlight = true;
+  lastPollAt = Date.now();
   try {
     await refreshHealth();
     await refreshSessionPicker();
@@ -5061,6 +5084,8 @@ async function refreshAll() {
     relayConnectedSince = null;
     el('relayUptime').textContent = '';
     el('relayStatus').textContent = 'relay: unreachable - ' + err.message;
+  } finally {
+    refreshAllInFlight = false;
   }
 }
 
@@ -5100,16 +5125,17 @@ const KIND_REFRESH = {
   analytics: () => { renderFrictionCheck(); renderFrictionReview(); renderFrictionSnoozes(); renderFrictionTrends(); renderFrictionRegressions(); },
 };
 
+let activeEventSource = null;
 function connectEvents() {
+  if (activeEventSource) { try { activeEventSource.close(); } catch { /* ignore */ } }
   const es = new EventSource(BASE + '/events');
+  activeEventSource = es;
+  es.onopen = () => { sseConnected = true; };
+  es.onerror = () => { sseConnected = false; };
   es.addEventListener('update', (e) => {
     let data;
     try { data = JSON.parse(e.data); } catch { return; }
     if (data.kind === 'action_start') {
-      // See tools/web-scout/relay.mjs withLoggedAction - fires the moment a
-      // command dispatches, before it resolves, so a dom.wait/idb.wait/
-      // dom.pick round trip (up to 10-15s) shows a live "running..." row
-      // instead of a dead-looking dashboard.
       if (data.sessionId === currentSessionId) {
         pendingActions.set(`${data.type}:${data.startedAt}:${data.agentName}`, { ...data });
         debouncedPendingRerender();
@@ -5119,23 +5145,19 @@ function connectEvents() {
     const refresh = KIND_REFRESH[data.kind];
     if (!refresh) return;
     if (data.kind === 'action' && data.sessionId === currentSessionId) {
-      // The finishing action's own row is now in the DB - drop every
-      // pending entry for this session (simplest correct clear; a real
-      // finish always follows its own start).
       for (const [key, p] of pendingActions) if (p.sessionId === currentSessionId) pendingActions.delete(key);
     }
-    if (data.sessionId === null || data.sessionId === currentSessionId) refresh();
+    if (data.sessionId === null || data.sessionId === currentSessionId) Promise.resolve(refresh()).catch(() => {});
   });
-  // EventSource auto-reconnects on its own; the 3s poll below is a lower-
-  // frequency fallback in case it stays down for a while.
+  window.addEventListener('pagehide', () => { try { es.close(); } catch { /* ignore */ } }, { once: true });
 }
 
 el('sessionPicker').addEventListener('change', (e) => { currentSessionId = Number(e.target.value); refreshSessionDetail(); });
-el('tagFilter').addEventListener('input', () => refreshSessionPicker());
+el('tagFilter').addEventListener('input', debounce(() => refreshSessionPicker(), 180));
 
 el('actionTypeFilter').addEventListener('change', () => { savedTypeFilter = el('actionTypeFilter').value; saveActionPrefs(); renderActions(lastActions); });
 el('actionOkFilter').addEventListener('change', () => { saveActionPrefs(); renderActions(lastActions); });
-el('actionSearch').addEventListener('input', () => { saveActionPrefs(); renderActions(lastActions); });
+el('actionSearch').addEventListener('input', debounce(() => { saveActionPrefs(); renderActions(lastActions); }, 150));
 el('actionClearFilters').addEventListener('click', clearActionFilters);
 el('actionOkFilter').value = initialActionPrefs.ok || '';
 el('actionSearch').value = initialActionPrefs.search || '';
@@ -5170,6 +5192,13 @@ el('actionsTable').addEventListener('click', async (e) => {
   const a = actionById(Number(btn.dataset.id));
   if (!a) return;
   if (btn.dataset.act === 'copy-cli') { const cli = actionToCli(a); if (cli) copyText(cli, 'CLI command'); }
+  else if (btn.dataset.act === 'copy-crv') {
+    const cleanParams = { ...(a.params ?? {}) };
+    delete cleanParams.via; delete cleanParams.macroId; delete cleanParams.macroName; delete cleanParams.macroRun;
+    const storeGuess = cleanParams.store || '<store>';
+    const cmd = `node tools/web-scout/cli.mjs crv run --stores ${storeGuess} --type ${a.type} --params '${JSON.stringify(cleanParams).replace(/'/g, "'\\''")}'`;
+    copyText(cmd, 'crv run command');
+  }
   else if (btn.dataset.act === 'copy-params') copyText(JSON.stringify(a.params, null, 2), 'params');
   else if (btn.dataset.act === 'copy-result') copyText(actionResultText(a), a.ok ? 'result' : 'error');
   else if (btn.dataset.act === 'explain') {
@@ -5440,8 +5469,9 @@ el('askForm').addEventListener('submit', async (e) => {
 let refreshAllTimer = null;
 function restartPolling() {
   if (refreshAllTimer) clearInterval(refreshAllTimer);
-  refreshAllTimer = setInterval(refreshAll, settings.pollIntervalMs);
+  refreshAllTimer = setInterval(() => refreshAll({ fromPoll: true }), settings.pollIntervalMs);
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
 
 // ---------- Panel shell ----------
 // Every .hud-section panel shares one head (collapse chevron, title, count +
@@ -6144,7 +6174,7 @@ function initPanelShell() {
   el('hudPrintBtn').addEventListener('click', () => window.print());
   el('setAutoCollapseEmpty').addEventListener('change', (e) => { panelPrefs.autoCollapseEmpty = e.target.checked; savePanelPrefs(); applyPanelChrome(); schedulePanelUpdate(); });
   el('panelsResetBtn').addEventListener('click', () => {
-    panelPrefs = { collapsed: {}, hidden: {}, height: {}, order: {}, autoCollapseEmpty: true };
+    panelPrefs = { collapsed: {}, hidden: {}, height: {}, order: {}, autoCollapseEmpty: true, savingsView: {} };
     savePanelPrefs();
     applyPanelOrder();
     buildNavChips();
@@ -6183,10 +6213,10 @@ initPanelShell();
 
 refreshAll();
 refreshSavings();
-setInterval(refreshSavings, 30000);
+setInterval(() => { if (!document.hidden) refreshSavings(); }, 30000);
 connectEvents();
 restartPolling();
-setInterval(renderRadar, 2000);
+setInterval(() => { if (!document.hidden) renderRadar(); }, 2000);
 
 // ---------- Settings dialog wiring ----------
 

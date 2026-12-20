@@ -47,25 +47,29 @@ test('level: higher is worse for counts, lower is worse for free disk, null is u
   assert.equal(level('orphans', 1), 'warn');
 });
 
-test('findOrphanBrowsers lists only root browsers naming one of OUR profile dirs whose owner/parent is dead', () => {
+test('findOrphanBrowsers lists only headless root browsers naming OUR non-CRV profile dirs whose owner (or unmarked parent) is dead', () => {
   const dead = deadPid();
   const deadOwned = createScratchDir(PFX, { baseDir: root, ownerPid: dead });
   const liveOwned = createScratchDir(PFX, { baseDir: root, ownerPid: process.pid });
+  const unmarked = fs.mkdtempSync(path.join(root, PFX));
+  const crvTab = fs.mkdtempSync(path.join(root, 'webscout-crv-tab-profile-'));
   const cmd = (dir, extra = '') => `"msedge.exe" --headless=new --user-data-dir=${dir} ${extra}`;
   const procs = [
     { pid: 101, ppid: process.pid, commandLine: cmd(deadOwned) },                       // parent alive, owner dead -> orphan
-    { pid: 102, ppid: dead, commandLine: cmd(liveOwned) },                              // parent dead -> orphan
+    { pid: 102, ppid: dead, commandLine: cmd(unmarked) },                               // unmarked, parent dead -> orphan
     { pid: 103, ppid: process.pid, commandLine: cmd(liveOwned) },                       // healthy
     { pid: 104, ppid: dead, commandLine: cmd(deadOwned, '--type=renderer') },           // child process, skipped
     { pid: 105, ppid: dead, commandLine: '"msedge.exe" --user-data-dir=C:\\Users\\me\\AppData\\Local\\Microsoft\\Edge\\User Data' }, // the user's own browser
     { pid: 106, ppid: dead, commandLine: cmd(path.join(root, 'not-ours-profile')) },    // right root, wrong prefix
+    { pid: 107, ppid: dead, commandLine: cmd(liveOwned) },                              // Windows Edge trampoline: dead ppid, live owner -> NOT orphan
+    { pid: 108, ppid: dead, commandLine: `"msedge.exe" --user-data-dir=${deadOwned}` }, // headed window -> NOT orphan
+    { pid: 109, ppid: dead, commandLine: cmd(crvTab) },                                 // operator CRV tab -> NOT orphan
   ];
   const found = findOrphanBrowsers(procs, { baseDir: root });
   assert.deepEqual(found.map((o) => o.pid).sort(), [101, 102]);
   assert.equal(found.find((o) => o.pid === 101).reason, 'owner dead');
   assert.equal(found.find((o) => o.pid === 102).reason, 'parent dead');
-  fs.rmSync(deadOwned, { recursive: true, force: true });
-  fs.rmSync(liveOwned, { recursive: true, force: true });
+  for (const d of [deadOwned, liveOwned, unmarked, crvTab]) fs.rmSync(d, { recursive: true, force: true });
 });
 
 test('readFootprint marks a run at least 1.5x the median of the ten before it as a jump', () => {

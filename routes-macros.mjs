@@ -112,6 +112,7 @@ export function macroRoutes(d) {
       const agentName = body.agent || DEFAULT_AGENT;
       const continueOnError = !!body.continueOnError;
       const confirmCrossContext = !!body.confirm;
+      const bisect = !!body.bisect;
       const fromStep = Number.isInteger(body.fromStep) && body.fromStep > 0 ? body.fromStep : 0;
       const session = requireActiveSession();
 
@@ -194,16 +195,18 @@ export function macroRoutes(d) {
         const stepStartedAt = Date.now();
         // A macro step is dispatched internally, so it used to bypass the pre-action warn that the
         // same click gets through POST /command. Same facts, same dedupe, collected per replay.
+        let stepRiskWarning = null;
         try {
           const stepFacts = frictionFactsFor(session.id, step.type, step.params ?? {}, agentName);
           const assessment = stepFacts?.evaluation.assessment;
           if (assessment) {
             frictionTracker.recordWarn(session.id, stepFacts.key, assessment.liveUnresolved);
             frictionWarnings.push({ step: fromStep + results.length + 1, type: step.type, message: assessment.message });
+            stepRiskWarning = assessment.message;
           }
         } catch { /* best-effort - friction bookkeeping never blocks a replay */ }
         try {
-          const { result } = await withLoggedAction(session.id, step.type, { ...step.params, via: 'macro', macroId: macro.id, macroName: macro.name, macroRun }, () => dispatchCommand(step.type, step.params ?? {}, stepTimeoutMs, agentName), agentName);
+          const { result, actionId } = await withLoggedAction(session.id, step.type, { ...step.params, via: 'macro', macroId: macro.id, macroName: macro.name, macroRun }, () => dispatchCommand(step.type, step.params ?? {}, stepTimeoutMs, agentName), agentName);
           // A macro's mutating steps (idb.put/delete/eval/...) previously
           // never bumped sessionMutationCounters - invisible to /command's
           // own cache too, so a stale read cached before this macro ran
@@ -213,9 +216,12 @@ export function macroRoutes(d) {
           // path above.
           if (MUTATING_TYPES.has(step.type)) bumpMutationCounter(session.id);
           noteScopedRead(session.id, result, { agentName, type: step.type, params: step.params });
-          if (cacheKey) storeReadCache(session.id, cacheKey, result);
-          results.push({ type: step.type, ok: true, result, durationMs: Date.now() - stepStartedAt });
+          if (cacheKey) storeReadCache(session.id, cacheKey, result, actionId);
+          results.push({ type: step.type, ok: true, result, actionId, durationMs: Date.now() - stepStartedAt, ...(stepRiskWarning ? { riskWarning: stepRiskWarning } : {}) });
         } catch (err) {
+          if (MUTATING_TYPES.has(step.type) && (err?.status === 504 || /timed out/i.test(String(err?.message ?? '')))) {
+            bumpMutationCounter(session.id);
+          }
           let stepContext = null;
           try { stepContext = frictionFactsFor(session.id, step.type, step.params ?? {}, agentName)?.context ?? null; } catch { /* best-effort */ }
           const { match: knownIssue } = matchKnownIssueForError(err.message);
@@ -226,6 +232,7 @@ export function macroRoutes(d) {
       // A failed step says what to do about it: why it fails, a swap for the selector when history knows what worked
       // after this failure, and the resume. Each is a notice step, so every surface can run it (a write needs confirm).
       let heal = null;
+      let bisectReport = null;
       const failedAt = results.findIndex((r) => !r.ok);
       if (failedAt !== -1) {
         const index = fromStep + failedAt;
@@ -241,6 +248,22 @@ export function macroRoutes(d) {
         } catch { /* best-effort - the resume step below still helps */ }
         steps.push(notices.macroResumeCommand(macro.id, index));
         heal = { step: index + 1, type: step.type, error: results[failedAt].error, errorClass: friction.classifyError(results[failedAt].error), next: steps };
+        if (bisect) {
+          let consoleErrorsAtStep = [];
+          try {
+            const c = await dispatchCommand('console.log', { level: 'error', limit: 5 }, COMMAND_TIMEOUT_MS, agentName);
+            consoleErrorsAtStep = (c?.entries ?? []).slice(-3).map((e) => e.message);
+          } catch { /* best-effort */ }
+          bisectReport = {
+            failedStep: index + 1,
+            lastOkStep: failedAt > 0 ? fromStep + failedAt : null,
+            culprit: { stepIndex: index, type: step.type, params: step.params ?? {}, error: results[failedAt].error, errorClass: friction.classifyError(results[failedAt].error) },
+            ...(consoleErrorsAtStep.length ? { consoleErrorsAtStep } : {}),
+            resumeFromStep: index,
+          };
+        }
+      } else if (bisect) {
+        bisectReport = { failedStep: null, lastOkStep: fromStep + results.length, note: 'all steps passed - no failing step to isolate' };
       }
       broadcastUpdate('action', session.id);
       broadcastUpdate('macro', null); // this run changed the macro's own record: the nudge must not keep quoting the old one
@@ -255,13 +278,21 @@ export function macroRoutes(d) {
       // caller genuinely needs detail to debug), and {"full": true} opts
       // back into every step's full result.
       const includeFull = !!body.full;
-      const compactResults = results.map((r) => (includeFull || !r.ok
-        ? r
+      const compactResults = results.map((r) => {
+        if (includeFull || !r.ok) {
+          const { actionId: _aid, ...pub } = r;
+          return pub;
+        }
         // riskWarning is a short string, not a result body - the whole point of compacting is
         // to not echo back a potentially-large result the caller already has; a warning that a
         // step is about to repeat a known-bad selector is exactly the kind of thing compacting
         // must not silently drop.
-        : { type: r.type, ok: r.ok, skipped: r.skipped, reason: r.reason, durationMs: r.durationMs, ...(r.riskWarning ? { riskWarning: r.riskWarning } : {}) }));
+        const entry = { type: r.type, ok: r.ok, skipped: r.skipped, reason: r.reason, durationMs: r.durationMs, ...(r.riskWarning ? { riskWarning: r.riskWarning } : {}) };
+        if (r.actionId) {
+          try { dbApi.setActionDelivered(r.actionId, JSON.stringify(entry).length); } catch { /* best-effort */ }
+        }
+        return entry;
+      });
       return {
         macro: { id: macro.id, name: macro.name },
         fromStep,
@@ -270,10 +301,11 @@ export function macroRoutes(d) {
         skippedCount,
         results: compactResults,
         ...(heal ? { heal } : {}),
+        ...(bisectReport ? { bisect: bisectReport } : {}),
         ...(frictionWarnings.length ? { frictionWarnings } : {}),
         ...(riskPreview.length ? { riskPreview } : {}),
         ...(priorNeverSucceeding
-          ? { warning: `macro "${macro.name}" (#${macro.id}) has run ${priorNeverSucceeding.attemptedSteps} step(s) before this and never once succeeded - check "macro inspect ${macro.id}" or the dashboard's macro health strip before relying on it again.` }
+          ? { warning: `macro "${macro.name}" (#${macro.id}) has run ${priorNeverSucceeding.attemptedSteps} step(s) before this and never once succeeded - check "macro show ${macro.id}" or the dashboard's macro health strip before relying on it again.` }
           : {}),
       };
     },

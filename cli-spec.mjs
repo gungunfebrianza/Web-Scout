@@ -37,7 +37,7 @@ export const CLI_SPEC = [
   { cmd: 'search', pos: [1, Infinity], mcp: 'webscout_meta.search' },
   { cmd: 'friction resolve', pos: [2, 2], val: ['--note'], mcp: 'webscout_meta.friction', params: { '--note': 'note' } },
   { cmd: 'friction unresolve', pos: [2, 2], mcp: 'webscout_meta.friction' },
-  { cmd: 'friction explain', pos: [2, 2], mcp: 'webscout_meta.friction' },
+  { cmd: 'friction explain', pos: [2, 2], val: ['--agent'], mcp: 'webscout_meta.friction' },
   { cmd: 'friction list', read: '/friction/resolutions', pos: [0, 0], mcp: 'webscout_meta.friction' },
   { cmd: 'friction config', read: '/friction/config', pos: [0, 0], mcp: 'webscout_meta.friction' },
   { cmd: 'friction session', read: '/friction/session', pos: [0, 0], mcp: 'webscout_meta.friction' },
@@ -65,8 +65,8 @@ export const CLI_SPEC = [
     cmd: 'known-issues import', pos: [1, 1], bool: ['--confirm'], mcp: 'webscout_meta.friction', params: { '--confirm': 'confirm' },
   },
   {
-    cmd: 'known-issues promote', pos: [1, 1], bool: ['--confirm'], val: ['--remediation', '--description', '--signature', '--review-by'], mcp: 'webscout_meta.friction',
-    params: { '--confirm': 'confirm', '--remediation': 'remediation', '--description': 'description', '--review-by': 'reviewBy' },
+    cmd: 'known-issues promote', pos: [1, 1], bool: ['--confirm', '--with-retry'], val: ['--remediation', '--description', '--signature', '--review-by'], mcp: 'webscout_meta.friction',
+    params: { '--confirm': 'confirm', '--with-retry': 'withRetry', '--remediation': 'remediation', '--description': 'description', '--review-by': 'reviewBy' },
     cliOnly: { '--signature': 'rarely needed - the draft already carries the stable literal prefix; an MCP caller can edit known-issues.json directly for a custom matcher' },
   },
   { cmd: 'token-report', pos: [0, 0], val: ['--session'], mcp: 'webscout_meta.token_report', params: { '--session': 'sessionId' } },
@@ -171,8 +171,8 @@ export const CLI_SPEC = [
     cliOnly: { '--expect-file': 'shell-quoting workaround - an MCP caller passes expect inline as a string or JSON' },
   },
   {
-    cmd: 'crv run', pos: [0, 0], bool: ['--allow-extra', '--verbose'], val: ['--stores', '--type', '--params', '--expect', '--expect-file', '--samples', '--agent'], mcp: 'webscout_idb.crv_run',
-    params: { '--stores': 'stores', '--type': 'type', '--params': 'params', '--expect': 'expect', '--allow-extra': 'allowExtra', '--samples': 'samples', '--verbose': 'verbose' },
+    cmd: 'crv run', pos: [0, 0], bool: ['--allow-extra', '--verbose'], val: ['--stores', '--type', '--params', '--expect', '--expect-file', '--witness', '--samples', '--agent'], mcp: 'webscout_idb.crv_run',
+    params: { '--stores': 'stores', '--type': 'type', '--params': 'params', '--expect': 'expect', '--witness': 'witness', '--allow-extra': 'allowExtra', '--samples': 'samples', '--verbose': 'verbose' },
     cliOnly: { '--expect-file': 'shell-quoting workaround - an MCP caller passes expect inline as a string or JSON' },
   },
   {
@@ -180,8 +180,8 @@ export const CLI_SPEC = [
     // selector - CLI convention (domSelector, same as every dom.* command);
     // MCP takes it as the named param `selector` instead (no flag/param
     // mapping needed for a bare positional).
-    cmd: 'crv preflight', pos: [0, 1], val: ['--stores', '--agent', '--plan'], mcp: 'webscout_idb.crv_preflight',
-    params: { '--stores': 'stores', '--plan': 'plan' },
+    cmd: 'crv preflight', pos: [0, 1], bool: ['--check-fresh'], val: ['--stores', '--agent', '--plan'], mcp: 'webscout_idb.crv_preflight',
+    params: { '--stores': 'stores', '--plan': 'plan', '--check-fresh': 'checkFresh' },
   },
   {
     cmd: 'crv seed', pos: [2, 2], val: ['--manifest', '--agent'], mcp: 'webscout_idb.crv_seed',
@@ -194,8 +194,8 @@ export const CLI_SPEC = [
   { cmd: 'crv serve', pos: [1, 1], val: ['--port'], mcp: null, mcpExempt: 'process control - spawns a local static-file-server process on the caller\'s own machine, same category as relay start/stop' },
   { cmd: 'crv stop', pos: [0, 0], val: ['--port'], mcp: null, mcpExempt: 'process control - kills a local process by pid, same category as relay start/stop' },
   { cmd: 'crv launch', pos: [1, 1], bool: ['--headless', '--headed'], val: ['--agent'], mcp: null, mcpExempt: 'process control - launches a real OS browser process on the caller\'s own machine, same category as relay start/stop' },
-  { cmd: 'idb diff', pos: [2, 2], mcp: 'webscout_idb.diff' },
-  { cmd: 'idb diff-golden', pos: [2, 2], mcp: 'webscout_idb.diff_golden' },
+  { cmd: 'idb diff', pos: [2, 2], bool: ['--to-expect'], mcp: 'webscout_idb.diff', params: { '--to-expect': 'toExpect' } },
+  { cmd: 'idb diff-golden', pos: [2, 2], bool: ['--to-expect'], mcp: 'webscout_idb.diff_golden', params: { '--to-expect': 'toExpect' } },
   { cmd: 'idb restore', pos: [0, 1], val: ['--golden', '--agent'], mcp: 'webscout_idb.restore', params: { '--golden': 'golden' } },
   {
     cmd: 'idb put', pos: [1, 2], bool: ['--dry-run'], val: ['--agent', '--file'], mcp: 'webscout_idb.put',
@@ -245,8 +245,8 @@ export const CLI_SPEC = [
   { cmd: 'macro list', read: '/macros', pos: [0, 0], bool: ['--risk', '--health'], mcp: 'webscout_macro.list', params: { '--risk': 'risk', '--health': 'health' } },
   { cmd: 'macro show', pos: [1, 1], mcp: 'webscout_macro.show' },
   {
-    cmd: 'macro run', pos: [1, 1], bool: ['--continue-on-error', '--confirm', '--full'], val: ['--from-step'], mcp: 'webscout_macro.run',
-    params: { '--continue-on-error': 'continueOnError', '--confirm': 'confirm', '--full': 'full', '--from-step': 'fromStep' },
+    cmd: 'macro run', pos: [1, 1], bool: ['--continue-on-error', '--confirm', '--full', '--bisect'], val: ['--from-step', '--agent'], mcp: 'webscout_macro.run',
+    params: { '--continue-on-error': 'continueOnError', '--confirm': 'confirm', '--full': 'full', '--bisect': 'bisect', '--from-step': 'fromStep' },
   },
   { cmd: 'macro update', pos: [2, 2], mcp: 'webscout_macro.update' },
   { cmd: 'macro delete', pos: [1, 1], mcp: 'webscout_macro.delete' },

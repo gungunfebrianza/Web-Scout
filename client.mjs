@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { startRelay, restartRelay, recordRelayEvent } from './relay-control.mjs';
 import { parseNotices, renderNotice, renderSteps, NOTICES_HEADER } from './notices.mjs';
@@ -128,8 +129,19 @@ function warnCacheDue(key) {
 }
 function warnCacheRecord(key) {
   const cache = readWarnCache();
-  cache[key] = Date.now();
-  try { fs.writeFileSync(warnCachePath(), JSON.stringify(cache, null, 2)); } catch { /* best-effort - a failed write just means the next call warns again, no worse than before this cache existed */ }
+  const now = Date.now();
+  for (const [k, ts] of Object.entries(cache)) {
+    if (typeof ts !== 'number' || now - ts >= WARN_CACHE_COOLDOWN_MS) delete cache[k];
+  }
+  cache[key] = now;
+  const p = warnCachePath();
+  const tmp = `${p}.${process.pid}.${now}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(cache, null, 2));
+    fs.renameSync(tmp, p);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
 }
 
 // A relay that died (another session's blanket `relay.mjs` kill did this
@@ -199,7 +211,7 @@ export async function ensureFreshRelayForNewSession() {
   while (tabs.length && Date.now() < deadline) {
     try {
       const now = await request('GET', '/agents', undefined, { autostart: false });
-      const names = Array.isArray(now) ? now.map((a) => a.name ?? a) : Object.keys(now ?? {});
+      const names = Array.isArray(now) ? now.map((a) => a.name ?? a) : Array.isArray(now?.agents) ? now.agents : Object.keys(now ?? {});
       if (tabs.every((t) => names.includes(t))) break;
     } catch { /* the relay is still coming up */ }
     await new Promise((r) => setTimeout(r, 250));
@@ -242,7 +254,7 @@ export async function request(method, pathName, body, { autostart = true } = {})
   // older callers); a relay that predates it falls through to the per-header handling below.
   const spoken = new Set();
   for (const n of parseNotices(res.headers.get(NOTICES_HEADER))) {
-    const legacy = { nudge: 'x-webscout-nudge', 'macro-match': 'x-webscout-macro-match', recovered: 'x-webscout-recovered', 'friction-broadcast': 'x-webscout-friction-broadcast', 'selector-risk': 'x-webscout-selector-risk' }[n.kind];
+    const legacy = { nudge: 'x-webscout-nudge', 'macro-match': 'x-webscout-macro-match', recovered: 'x-webscout-recovered', 'friction-broadcast': 'x-webscout-friction-broadcast', 'selector-risk': 'x-webscout-selector-risk', 'token-budget': 'x-webscout-budget', 'read-hint': 'x-webscout-hint' }[n.kind];
     if (legacy) spoken.add(legacy);
     if (n.kind === 'selector-risk') {
       const cacheKey = `selector-risk:${n.key ?? n.message}`;
@@ -250,7 +262,9 @@ export async function request(method, pathName, body, { autostart = true } = {})
       warnCacheRecord(cacheKey);
     }
     const text = renderNotice(n, noteStyle);
-    emitNote(n.kind === 'recovered' ? `recovered: ${text}` : text);
+    if (n.kind === 'token-budget') emitNote(text, 'token-budget');
+    else if (n.kind === 'read-hint') emitNote(`hint: ${text}`, 'read-hint');
+    else emitNote(n.kind === 'recovered' ? `recovered: ${text}` : text);
   }
   const nudge = res.headers.get('x-webscout-nudge');
   if (nudge && !spoken.has('x-webscout-nudge')) emitNote(nudge);
@@ -303,9 +317,9 @@ export async function request(method, pathName, body, { autostart = true } = {})
   // an identical full re-delivery) and its token-budget level: both are one-liners
   // the caller can act on next call, so they ride as notes like the rest.
   const hint = res.headers.get('x-webscout-hint');
-  if (hint) emitNote(`hint: ${hint}`, 'read-hint');
+  if (hint && !spoken.has('x-webscout-hint')) emitNote(`hint: ${hint}`, 'read-hint');
   const budgetNote = res.headers.get('x-webscout-budget');
-  if (budgetNote) emitNote(budgetNote, 'token-budget');
+  if (budgetNote && !spoken.has('x-webscout-budget')) emitNote(budgetNote, 'token-budget');
   // Running session token total (see relay.mjs's generic response wrapper) -
   // same header-not-body convention as the nudge above, for the same reason
   // (never change the shape of a command's own real result). Printed on
@@ -323,7 +337,12 @@ export async function request(method, pathName, body, { autostart = true } = {})
     const callTokens = callHeader === null ? NaN : Number(callHeader);
     emitNote(`session running total: ~${tokensSoFar} estimated tokens so far${Number.isFinite(callTokens) ? ` (+${callTokens} this call)` : ''}.`, 'session-tokens');
   }
-  const json = await res.json();
+  let json;
+  try {
+    json = await res.json();
+  } catch (parseErr) {
+    throw new Error(`relay at ${BASE}${pathName} returned non-JSON response (HTTP ${res.status}): ${parseErr.message}`);
+  }
   if (!json.ok) {
     // A refusal the relay recognises carries a notice (notices.mjs errorNotice): the way out, in this caller's style.
     const steps = json.notice ? renderSteps(json.notice, noteStyle) : '';
@@ -361,7 +380,8 @@ export async function netHistory({ sessionId, filter, minDuration, sort, limit }
     if (!health.active_session) throw new Error('no active session - pass sessionId, or start one');
     id = health.active_session.id;
   }
-  let entries = await request('GET', `/sessions/${id}/net`);
+  const qs = !filter && minDuration === undefined && sort !== 'duration' && limit !== undefined ? `?limit=${Number(limit)}` : '';
+  let entries = await request('GET', `/sessions/${id}/net${qs}`);
   entries = entries.map((e) => ({ ...e, durationMs: (Date.parse(e.ended_at) - Date.parse(e.started_at)) || null }));
   if (filter) entries = entries.filter((e) => (e.url ?? '').includes(filter));
   if (minDuration !== undefined) entries = entries.filter((e) => (e.durationMs ?? 0) >= Number(minDuration));
@@ -386,7 +406,8 @@ export async function consoleHistory({ sessionId, contains, level, limit } = {})
     if (!health.active_session) throw new Error('no active session - pass sessionId, or start one');
     id = health.active_session.id;
   }
-  let entries = await request('GET', `/sessions/${id}/console`);
+  const qs = !contains && !level && limit !== undefined ? `?limit=${Number(limit)}` : '';
+  let entries = await request('GET', `/sessions/${id}/console${qs}`);
   if (contains) entries = entries.filter((e) => (e.message ?? '').includes(contains));
   if (level) entries = entries.filter((e) => level.split(',').includes(e.level));
   if (limit !== undefined) entries = entries.slice(0, Number(limit));
@@ -457,6 +478,35 @@ export async function pageFresh({ localPath, urlPath, agent }) {
     pageStatus: remote.status, pageByteLength: remote.byteLength, pageSha256: remote.sha256,
     fresh: remote.sha256 === diskSha256,
   };
+}
+
+// Checks recently modified local web assets (.js/.css/.html) against what the tab actually serves
+// (via pageFresh). Used by `crv preflight --check-fresh` to catch stale SW/cache assets up front.
+export async function checkFreshFiles({ agent, files, maxFiles = 10 } = {}) {
+  let targets = Array.isArray(files) && files.length ? files : null;
+  if (!targets) {
+    try {
+      const r = spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8', timeout: 5000 });
+      targets = (r.stdout ?? '')
+        .split('\n')
+        .map((line) => line.slice(3).trim().replace(/^.* -> /, ''))
+        .filter((f) => f && /\.(js|mjs|css|html)$/i.test(f) && fs.existsSync(f))
+        .slice(0, maxFiles);
+    } catch {
+      targets = [];
+    }
+  }
+  const results = [];
+  for (const localPath of targets) {
+    try {
+      const r = await pageFresh({ localPath, agent });
+      results.push({ localPath, servedPath: r.servedPath, fresh: r.fresh, pageStatus: r.pageStatus });
+    } catch (err) {
+      results.push({ localPath, fresh: false, error: err.message });
+    }
+  }
+  const stale = results.filter((r) => !r.fresh).map((r) => r.localPath);
+  return { checked: results.length, staleCount: stale.length, stale, files: results };
 }
 
 // ---------- DB version check (drift + live-blocked probe) ----------
@@ -596,6 +646,14 @@ export function buildVerityScenarioStub(macro) {
     const id = `step-${i}`;
     if (step.type === 'dom.click') {
       steps.push({ id, action: 'invoke', selector: { name_regex: 'TODO' }, _web_scout_hint: step.params?.selector });
+    } else if (step.type === 'dom.clickWait') {
+      steps.push({ id: `${id}-click`, action: 'invoke', selector: { name_regex: 'TODO' }, _web_scout_hint: step.params?.selector });
+      const waitSel = step.params?.waitSelector ?? step.params?.selector;
+      if (step.params?.text) {
+        steps.push({ id: `${id}-wait`, action: 'wait_text_contains', selector: { name_regex: 'TODO' }, text_regex: step.params.text, _web_scout_hint: waitSel });
+      } else {
+        steps.push({ id: `${id}-wait`, action: 'wait_present', selector: { name_regex: 'TODO' }, _web_scout_hint: waitSel });
+      }
     } else if (step.type === 'dom.wait') {
       if (step.params?.text) {
         steps.push({ id, action: 'wait_text_contains', selector: { name_regex: 'TODO' }, text_regex: step.params.text, _web_scout_hint: step.params?.selector });
@@ -627,7 +685,7 @@ export function buildVerityScenarioStub(macro) {
 // already-parsed steps array (the file-reading, for cli.mjs's `suite run
 // <path>`, happens at the call site) so mcp-server.mjs can also pass steps
 // inline without a temp file.
-export async function runSuite(steps, { continueOnError = false } = {}) {
+export async function runSuite(steps, { continueOnError = false, agent } = {}) {
   if (!Array.isArray(steps) || !steps.length) throw new Error('steps must be a non-empty array');
   const results = [];
   // Memoizes a diff-golden step's own outcome by (name, idB) WITHIN this one
@@ -640,17 +698,18 @@ export async function runSuite(steps, { continueOnError = false } = {}) {
   const diffGoldenCache = new Map();
   for (const step of steps) {
     let outcome;
+    const stepAgent = step.agent ?? agent;
     try {
       if (step.type === 'macro') {
         if (!step.id) throw new Error('macro step requires "id"');
-        const r = await request('POST', `/macros/${step.id}/run`, { continueOnError: !!step.continueOnError, confirm: !!step.confirm, fromStep: step.fromStep });
+        const r = await request('POST', `/macros/${step.id}/run`, { agent: stepAgent, continueOnError: !!step.continueOnError, confirm: !!step.confirm, fromStep: step.fromStep });
         outcome = { ok: r.results.every((s) => s.ok), detail: r };
       } else if (step.type === 'assert') {
         const health = await request('GET', '/health');
         if (!health.active_session) throw new Error('assert step requires an active session - start one first');
         let checks = step.checks;
         if (!Array.isArray(checks)) checks = [checks];
-        const r = await request('POST', `/sessions/${health.active_session.id}/assert`, { checks });
+        const r = await request('POST', `/sessions/${health.active_session.id}/assert`, { agent: stepAgent, checks });
         outcome = { ok: r.passed, detail: r };
       } else if (step.type === 'diff-golden') {
         if (!step.name || !step.idB) throw new Error('diff-golden step requires "name" and "idB"');
@@ -664,8 +723,26 @@ export async function runSuite(steps, { continueOnError = false } = {}) {
           outcome = { ok: step.expectClean === false ? true : clean, detail: r };
           diffGoldenCache.set(memoKey, outcome);
         }
+      } else if (step.type === 'preflight') {
+        const r = await request('POST', '/crv/preflight', { agent: stepAgent, stores: step.stores, selector: step.selector, plan: step.plan });
+        outcome = { ok: !!r.ok, detail: r };
+      } else if (step.type === 'crv-run') {
+        const r = await request('POST', '/crv/run', {
+          agent: stepAgent, stores: step.stores, type: step.actionType ?? step.command, params: step.params ?? {},
+          expect: step.expect, allowExtra: step.allowExtra, samples: step.samples, verbose: step.verbose, witness: step.witness,
+        });
+        outcome = { ok: !!r.passed, detail: r };
+      } else if (step.type === 'verify') {
+        const r = await request('POST', '/state/verify', {
+          agent: stepAgent, baseline: step.baseline, stores: step.stores, expect: step.expect, allowExtra: step.allowExtra, samples: step.samples, verbose: step.verbose,
+        });
+        outcome = { ok: !!r.passed, detail: r };
+      } else if (step.type === 'friction-check') {
+        const qs = step.failOn ? `?failOn=${encodeURIComponent(Array.isArray(step.failOn) ? step.failOn.join(',') : String(step.failOn))}` : '';
+        const r = await request('GET', `/friction/check${qs}`);
+        outcome = { ok: !!r.ok, detail: r };
       } else {
-        outcome = { ok: false, detail: { error: `unknown suite step type '${step.type}' - expected macro/assert/diff-golden` } };
+        outcome = { ok: false, detail: { error: `unknown suite step type '${step.type}' - expected macro/assert/diff-golden/preflight/crv-run/verify/friction-check` } };
       }
     } catch (err) {
       outcome = { ok: false, detail: { error: err.message } };

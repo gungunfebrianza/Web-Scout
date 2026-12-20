@@ -7,7 +7,7 @@ import * as friction from './friction.mjs';
 import * as notices from './notices.mjs';
 
 export function frictionRoutes(d) {
-  const { allActionsIncremental, allFrictionTargets, broadcastUpdate, COMMAND_TYPES, commitsBetween, compileSignature, computeAnalytics, dbApi, declareFrictionResolved, DEFAULT_AGENT, ensureFrictionSession, frictionFactsFor, frictionTargetFromBody, frictionTracker, getAnalytics, HOST, HttpError, KNOWN_ISSUES_PATH, loadKnownIssues, PORT, readJsonBody, readKnownIssuesRaw, readSharedKnownIssues, resolveFrictionCluster } = d;
+  const { allActionsIncremental, allFrictionTargets, broadcastUpdate, COMMAND_TYPES, PRUNABLE_READ_TYPES, commitsBetween, compileSignature, computeAnalytics, dbApi, declareFrictionResolved, DEFAULT_AGENT, ensureFrictionSession, frictionFactsFor, frictionTargetFromBody, frictionTracker, getAnalytics, HOST, HttpError, KNOWN_ISSUES_PATH, loadKnownIssues, PORT, readJsonBody, readKnownIssuesRaw, readSharedKnownIssues, resolveFrictionCluster } = d;
   // An entry may carry reviewBy (YYYY-MM-DD): a workaround is a bet that the cause stays the same, so say when to look again.
   const validReviewBy = (v) => v === undefined || v === null || v === '' || (/^\d{4}-\d{2}-\d{2}$/.test(String(v)) && !Number.isNaN(Date.parse(v)));
   const today = () => new Date().toISOString().slice(0, 10);
@@ -27,6 +27,11 @@ export function frictionRoutes(d) {
     const steps = (notice.next ?? []).map((c, i) => ({ n: i + 1, label: c.label, cli: c.cli, http: c.http, mutating: notices.parseHttpStep(c)?.mutating ?? null }));
     return { notice, steps };
   }
+  function writeJsonAtomic(filePath, value) {
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+    fs.renameSync(tmp, filePath);
+  }
   // The renew / retire writer: find the entry, apply `change` to the list, and only write on confirm:true.
   function rewriteKnownIssues(body, change, verb) {
     const current = readKnownIssuesRaw();
@@ -34,7 +39,7 @@ export function frictionRoutes(d) {
     if (!entry) throw new HttpError(404, `no known issue "${body.id}" in ${KNOWN_ISSUES_PATH} (list them with "known-issues export")`);
     const after = change(current);
     if (body.confirm !== true) return { written: false, wouldChange: verb === 'retired' ? { retire: entry } : { renew: { id: entry.id, from: entry.reviewBy ?? null, to: String(body.reviewBy) } }, file: KNOWN_ISSUES_PATH, note: 'dry run - repeat with confirm:true (CLI: --confirm) to write it' };
-    fs.writeFileSync(KNOWN_ISSUES_PATH, `${JSON.stringify(after, null, 2)}\n`);
+    writeJsonAtomic(KNOWN_ISSUES_PATH, after);
     d.dropAnalyticsCache();
     broadcastUpdate('analytics', null);
     return { written: true, [verb]: body.id, file: KNOWN_ISSUES_PATH };
@@ -134,7 +139,7 @@ export function frictionRoutes(d) {
       try {
         if (given(body.days)) oldResults = dbApi.pruneOldResults({ days: body.days, dryRun: !confirm });
         if (given(body.noticeDays)) oldNotices = dbApi.pruneOldNotices({ days: body.noticeDays, dryRun: !confirm });
-        if (given(body.readDays)) oldReads = dbApi.pruneOldReadRows({ days: body.readDays, types: Object.entries(COMMAND_TYPES).filter(([, meta]) => !meta.mutating).map(([t]) => t), dryRun: !confirm });
+        if (given(body.readDays)) oldReads = dbApi.pruneOldReadRows({ days: body.readDays, types: PRUNABLE_READ_TYPES ? [...PRUNABLE_READ_TYPES] : Object.entries(COMMAND_TYPES).filter(([, meta]) => !meta.mutating).map(([t]) => t), dryRun: !confirm });
       } catch (err) { throw new HttpError(400, err.message); }
       return {
         dryRun: !confirm,
@@ -215,7 +220,8 @@ export function frictionRoutes(d) {
       if (!parsed) throw new HttpError(400, `step ${n} (${step.label}) has no runnable HTTP form - run it yourself: ${step.cli}`);
       if (parsed.mutating && body.confirm !== true) return { ran: false, notice: { id: notice.id, kind: notice.kind, message: notice.message }, step, wouldRun: { method: parsed.method, path: parsed.path, body: parsed.body }, note: 'dry run - this step writes; repeat with confirm:true (CLI: --confirm) to run it' };
       const res = await fetch(`http://${HOST}:${PORT}${parsed.path}`, { method: parsed.method, ...(parsed.method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(parsed.body) }) });
-      const json = await res.json();
+      let json;
+      try { json = await res.json(); } catch { throw new HttpError(res.status || 502, `step ${n} returned non-JSON response (HTTP ${res.status})`); }
       return { ran: true, notice: { id: notice.id, kind: notice.kind, message: notice.message }, step, ok: json.ok === true, ...(json.ok ? { result: json.result } : { error: json.error }) };
     },
   },
@@ -289,10 +295,11 @@ export function frictionRoutes(d) {
     pattern: /^\/friction\/check$/,
     handler: async (req) => {
       const q = new URL(req.url, `http://${HOST}`).searchParams;
-      const KINDS = ['worsening', 'review', 'relapse'];
-      const failOn = q.get('failOn') ? q.get('failOn').split(',').map((s) => s.trim()).filter(Boolean) : KINDS;
-      const bad = failOn.filter((k) => !KINDS.includes(k));
-      if (bad.length) throw new HttpError(400, `failOn must be a list of ${KINDS.join('|')} (got ${bad.join(', ')})`);
+      const DEFAULT_KINDS = ['worsening', 'review', 'relapse'];
+      const ALL_KINDS = [...DEFAULT_KINDS, 'macro', 'verity', 'host'];
+      const failOn = q.get('failOn') ? q.get('failOn').split(',').map((s) => s.trim()).filter(Boolean) : DEFAULT_KINDS;
+      const bad = failOn.filter((k) => !ALL_KINDS.includes(k));
+      if (bad.length) throw new HttpError(400, `failOn must be a list of ${ALL_KINDS.join('|')} (got ${bad.join(', ')})`);
       const { actions } = allActionsIncremental();
       const snoozed = new Set(dbApi.listFrictionSnoozes().map((s) => s.key));
       const problems = [];
@@ -308,12 +315,38 @@ export function frictionRoutes(d) {
         }
       }
       if (failOn.includes('relapse')) {
-        for (const r of friction.buildRelapses(dbApi.listFrictionResolutions(), actions)) {
+        let verityRuns = [];
+        try { verityRuns = dbApi.listAllVerityRuns(); } catch { /* best-effort */ }
+        for (const r of friction.buildRelapses(dbApi.listFrictionResolutions(), actions, { verityRuns })) {
           if (snoozed.has(r.key)) continue;
           problems.push({ kind: 'relapse', key: r.key, message: r.summary, next: [notices.regressionsCommand()] });
         }
       }
-      const counts = Object.fromEntries(KINDS.map((k) => [k, problems.filter((p) => p.kind === k).length]));
+      if (failOn.includes('macro') || failOn.includes('verity')) {
+        const analytics = getAnalytics();
+        if (failOn.includes('macro')) {
+          for (const m of analytics.macrosNeverSucceeding ?? []) {
+            if (snoozed.has(`macro::${m.id}`)) continue;
+            problems.push({ kind: 'macro', key: `macro::${m.id}`, message: `macro "${m.name}" (#${m.id}) has run ${m.attemptedSteps} step(s) and never succeeded` });
+          }
+        }
+        if (failOn.includes('verity')) {
+          for (const v of analytics.verityFailingLabels ?? []) {
+            if (snoozed.has(`verity::${v.label}`)) continue;
+            problems.push({ kind: 'verity', key: `verity::${v.label}`, message: `verity label "${v.label}" is still failing (${v.failCount} fail(s))` });
+          }
+        }
+      }
+      if (failOn.includes('host') && typeof d.preflightHostReport === 'function') {
+        try {
+          const host = d.preflightHostReport();
+          for (const w of host?.warnings ?? []) {
+            problems.push({ kind: 'host', key: `host::${w.slice(0, 40)}`, message: w });
+          }
+        } catch { /* best-effort */ }
+      }
+      const reportKinds = [...new Set([...DEFAULT_KINDS, ...failOn])];
+      const counts = Object.fromEntries(reportKinds.map((k) => [k, problems.filter((p) => p.kind === k).length]));
       return { ok: problems.length === 0, failOn, counts, problems, snoozed: snoozed.size };
     },
   },
@@ -368,9 +401,21 @@ export function frictionRoutes(d) {
     handler: async () => {
       let candidates = [];
       try { candidates = computeAnalytics().knownIssueCandidates ?? []; } catch { /* best-effort */ }
-      const list = friction.buildRelapses(dbApi.listFrictionResolutions(), allActionsIncremental().actions).map((x) => {
+      let verityRuns = [];
+      try { verityRuns = dbApi.listAllVerityRuns(); } catch { /* best-effort */ }
+      const allActions = allActionsIncremental().actions;
+      const fsPatches = allActions.filter((a) => a.type === 'fs.patch' && a.ok);
+      const list = friction.buildRelapses(dbApi.listFrictionResolutions(), allActions, { verityRuns }).map((x) => {
         const hit = x.failuresSince >= RELAPSE_PROMOTE_AT && x.lastError ? candidates.find((c) => c.draft?.signature && x.lastError.includes(c.draft.signature)) : null;
-        return { ...x, changedBetween: commitsBetween(x.resolvedAt, x.firstFailedAt), ...(hit ? { next: [notices.promoteCommand(hit.draft.id)] } : {}) };
+        const patchesBetween = fsPatches
+          .filter((p) => p.started_at && p.started_at >= x.resolvedAt && p.started_at <= x.firstFailedAt)
+          .map((p) => ({ actionId: p.id, sessionId: p.session_id, file: p.params?.file ?? null, at: p.started_at }));
+        return {
+          ...x,
+          changedBetween: commitsBetween(x.resolvedAt, x.firstFailedAt),
+          ...(patchesBetween.length ? { patchesBetween } : {}),
+          ...(hit ? { next: [notices.promoteCommand(hit.draft.id)] } : {}),
+        };
       });
       return { count: list.length, relapses: list };
     },
@@ -424,7 +469,7 @@ export function frictionRoutes(d) {
       }
       if (body.confirm !== true) return { written: false, wouldAdd: add, skipped, file: KNOWN_ISSUES_PATH, note: 'dry run - repeat with confirm:true (CLI: --confirm) to append them' };
       if (add.length) {
-        fs.writeFileSync(KNOWN_ISSUES_PATH, `${JSON.stringify([...current, ...add], null, 2)}\n`);
+        writeJsonAtomic(KNOWN_ISSUES_PATH, [...current, ...add]);
         d.dropAnalyticsCache();
         broadcastUpdate('analytics', null);
       }
@@ -446,17 +491,19 @@ export function frictionRoutes(d) {
       const candidate = computeAnalytics().knownIssueCandidates.find((c) => c.draft.id === body.id);
       if (!candidate) throw new HttpError(404, `no known-issue candidate "${body.id}" (candidates are listed by "analytics")`);
       const text =(v, fallback) => (typeof v === 'string' && v.trim() ? v.trim() : fallback);
+      const remediationText = text(body.remediation, '');
+      const structuredRetry = body.retry && typeof body.retry === 'object' ? body.retry : (body.withRetry === true ? candidate.suggestedRetry : null);
       const entry = {
         id: text(body.newId, candidate.draft.id),
         signature: text(body.signature, candidate.draft.signature),
         description: text(body.description, candidate.draft.description),
-        remediation: text(body.remediation, ''),
+        remediation: remediationText && structuredRetry ? { text: remediationText, retry: structuredRetry } : remediationText,
         ...(body.reviewBy ? { reviewBy: String(body.reviewBy) } : {}),
       };
-      if (!entry.remediation) {
+      if (!remediationText) {
         const suggested = candidate.suggestedRemediation;
         if (suggested && body.confirm !== true) {
-          return { written: false, needsRemediation: true, wouldWrite: { ...entry, remediation: suggested }, suggestedFrom: candidate.suggestedFrom, file: KNOWN_ISSUES_PATH, note: 'dry run - the remediation is a SUGGESTION drawn from this project\'s own history; confirm it by repeating with --remediation "<text>" --confirm' };
+          return { written: false, needsRemediation: true, wouldWrite: { ...entry, remediation: body.withRetry === true && candidate.suggestedRetry ? { text: suggested, retry: candidate.suggestedRetry } : suggested }, suggestedFrom: candidate.suggestedFrom, ...(candidate.suggestedRetry ? { suggestedRetry: candidate.suggestedRetry } : {}), file: KNOWN_ISSUES_PATH, note: 'dry run - the remediation is a SUGGESTION drawn from this project\'s own history; confirm it by repeating with --remediation "<text>" --confirm' };
         }
         throw new HttpError(400, `remediation is required - a candidate does not know the fix. Review it, then promote with e.g. --remediation "..." (draft: ${JSON.stringify(entry)}${suggested ? `, suggested: ${JSON.stringify(suggested)}` : ''})`);
       }
@@ -467,7 +514,7 @@ export function frictionRoutes(d) {
       if (body.confirm !== true) return { written: false, wouldWrite: entry, file: KNOWN_ISSUES_PATH, note: 'dry run - repeat with confirm:true (CLI: --confirm) to append it' };
       let current = [];
       try { current = JSON.parse(fs.readFileSync(KNOWN_ISSUES_PATH, 'utf8')); } catch (err) { if (err.code !== 'ENOENT') throw new HttpError(409, `known-issues.json could not be read: ${err.message}`); }
-      fs.writeFileSync(KNOWN_ISSUES_PATH, `${JSON.stringify([...current, entry], null, 2)}\n`);
+      writeJsonAtomic(KNOWN_ISSUES_PATH, [...current, entry]);
       d.dropAnalyticsCache();
       broadcastUpdate('analytics', null);
       return { written: true, entry, file: KNOWN_ISSUES_PATH };

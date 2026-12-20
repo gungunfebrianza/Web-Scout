@@ -31,6 +31,20 @@ export function profileOf(commandLine) {
   return dir && PROFILE_PREFIXES.some((p) => path.basename(dir).startsWith(p)) ? dir : null;
 }
 
+function parsePsCpuTime(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return 0;
+  let days = 0;
+  let rest = s;
+  const dm = /^(\d+)-(.*)$/.exec(s);
+  if (dm) { days = Number(dm[1]) || 0; rest = dm[2]; }
+  const parts = rest.split(':').map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return (days * 86400) + (parts[0] * 3600) + (parts[1] * 60) + parts[2];
+  if (parts.length === 2) return (days * 86400) + (parts[0] * 60) + parts[1];
+  return (days * 86400) + (parts[0] || 0);
+}
+
 // Every browser process whose command line names a web-scout profile:
 // [{ pid, ppid, name, commandLine, cpuSeconds, createdAt }]
 export function listProfileProcesses() {
@@ -43,12 +57,13 @@ export function listProfileProcesses() {
       const parsed = JSON.parse(raw);
       return (Array.isArray(parsed) ? parsed : [parsed]).map((p) => ({ pid: p.pid, ppid: p.ppid, name: p.name, commandLine: p.cmd, cpuSeconds: Number(p.cpu) || 0, createdAt: p.created }));
     }
-    const r = spawnSync('ps', ['-eo', 'pid=,ppid=,etimes=,time=,comm=,args='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-    return r.stdout.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(l)).filter(Boolean)
-      .filter((m) => /webscout-[a-z]+-profile-/.test(m[6]) && !/(^|\/)ps$/.test(m[5]))
+    const r = spawnSync('ps', ['-eo', 'pid=,ppid=,etimes=,time=,args='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    return (r.stdout ?? '').split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(l)).filter(Boolean)
+      .filter((m) => /webscout-[a-z-]+-profile-/.test(m[5]) && !/(^|\/)ps(\s|$)/.test(m[5]))
       .map((m) => {
-        const [h, mi, s] = m[4].replace(/^\d+-/, '').split(':').map(Number);
-        return { pid: Number(m[1]), ppid: Number(m[2]), name: m[5], commandLine: m[6], cpuSeconds: (h * 3600) + (mi * 60) + s, createdAt: new Date(Date.now() - Number(m[3]) * 1000).toISOString() };
+        const exe = m[5].trim().split(/\s+/)[0] || '';
+        const etimes = Number(m[3]);
+        return { pid: Number(m[1]), ppid: Number(m[2]), name: path.basename(exe), commandLine: m[5], cpuSeconds: parsePsCpuTime(m[4]), createdAt: Number.isFinite(etimes) ? new Date(Date.now() - etimes * 1000).toISOString() : null };
       });
   } catch { return []; }
 }
@@ -123,7 +138,14 @@ export function reapBrowsers({ kill = false, all = false, procs } = {}) {
   const groups = listBrowserGroups(procs ? { procs } : {});
   const victims = groups.filter((g) => (all ? true : g.orphan));
   if (kill && victims.length) {
-    killPids(victims.flatMap((g) => g.pids));
+    let pidsToKill = victims.flatMap((g) => g.pids);
+    if (!procs) {
+      // Re-verify live processes right before SIGKILL/taskkill to avoid PID-reuse hazards.
+      const victimProfiles = new Set(victims.map((g) => path.resolve(g.profile).toLowerCase()));
+      const liveSet = new Set(listProfileProcesses().filter((p) => { const d = profileOf(p.commandLine); return d && victimProfiles.has(path.resolve(d).toLowerCase()); }).map((p) => p.pid));
+      pidsToKill = pidsToKill.filter((pid) => liveSet.has(pid));
+    }
+    killPids(pidsToKill);
     browserLedger({ ev: 'reap', groups: victims.length, processes: victims.reduce((s, g) => s + g.processes, 0), cpuSeconds: victims.reduce((s, g) => s + g.cpuSeconds, 0), all });
     try { sweepStale({ markerOnly: false, prefixes: ['webscout-browser-profile-'] }); } catch { /* dirs are the sweep's job anyway */ }
   }
@@ -142,7 +164,12 @@ export function writeStatus(groups, killed = []) {
     cpuSeconds: Math.round(groups.reduce((s, g) => s + g.cpuSeconds, 0)),
     killedNow: killed.reduce((s, g) => s + g.processes, 0),
   };
-  try { fs.writeFileSync(STATUS_FILE(), JSON.stringify(status)); } catch { /* status line just shows stale data */ }
+  try {
+    const file = STATUS_FILE();
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(status));
+    fs.renameSync(tmp, file);
+  } catch { /* status line just shows stale data */ }
   return status;
 }
 
@@ -158,12 +185,14 @@ export function browserLedger(event) {
 }
 
 export function readBrowserLedger({ file = LEDGER_FILE(), sinceMs = 0 } = {}) {
-  let text = '';
-  try { text = fs.readFileSync(file, 'utf8'); } catch { return []; }
   const out = [];
-  for (const line of text.split('\n')) {
-    if (!line.trim()) continue;
-    try { const e = JSON.parse(line); if (!sinceMs || Date.parse(e.at) >= sinceMs) out.push(e); } catch { /* torn line */ }
+  for (const candidate of [`${file}.old`, file]) {
+    let text = '';
+    try { text = fs.readFileSync(candidate, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      try { const e = JSON.parse(line); if (!sinceMs || Date.parse(e.at) >= sinceMs) out.push(e); } catch { /* torn line */ }
+    }
   }
   return out;
 }

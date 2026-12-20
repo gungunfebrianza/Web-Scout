@@ -106,8 +106,11 @@ const GUARD = fileURLToPath(new URL('./scratch-guard.mjs', import.meta.url));
 // how big a profile got, to decide whether slimmer flags / a seeded template are worth it.
 function logFootprint(dir) {
   if (process.env.WEBSCOUT_SCRATCH_LOG !== '1' || !fs.existsSync(dir)) return;
-  try { fs.appendFileSync(path.join(scratchRoot(), 'webscout-scratch-log.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), dir: path.basename(dir), bytes: dirSize(dir) })}
-`); } catch { /* logging only */ }
+  try {
+    const file = path.join(scratchRoot(), 'webscout-scratch-log.jsonl');
+    try { if (fs.statSync(file).size > LEDGER_MAX_BYTES) fs.renameSync(file, `${file}.old`); } catch { /* no log yet */ }
+    fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), dir: path.basename(dir), bytes: dirSize(dir) })}\n`);
+  } catch { /* logging only */ }
 }
 // Always-on, tiny append-only ledger of marked-dir lifecycle events (create / track / dispose), read by
 // the relay's host-health panels: per-session scratch cost, and "14 new profiles a day" creation trends.
@@ -174,20 +177,26 @@ export function setOwner(dir, pid) { writeMarker(dir, pid); }
 // { dir, track(pid), dispose() }. dispose() is idempotent: tree-kill, then delete.
 export function ownScratchDir(dir) {
   installHooks();
-  const entry = { pids: new Set() };
-  live.set(dir, entry);
+  let entry = live.get(dir);
+  if (!entry) {
+    entry = { pids: new Set() };
+    live.set(dir, entry);
+  }
   return {
     dir,
     track(pid) { if (!pid) return; entry.pids.add(pid); if (ledgered.has(dir)) ledger({ ev: 'track', dir: path.basename(dir), pid }); },
     // Detached watchdog: kills `pid`'s tree and removes the dir if this process dies uncleanly.
     guard(pid) { try { spawn(process.execPath, [GUARD, String(process.pid), String(pid), dir], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch { /* sweep is the backstop */ } }, // marker owner stays this process: if we die, the sweep kills the browser
     dispose() {
+      if (!live.has(dir)) return;
+      const pidCount = entry.pids.size;
       for (const pid of entry.pids) killTree(pid);
-      if (entry.pids.size) sleepSync(150);
+      entry.pids.clear();
+      if (pidCount) sleepSync(150);
       logFootprint(dir);
       const released = removeDirSync(dir);
       if (!released) reapLater(dir);
-      if (ledgered.delete(dir)) ledger({ ev: 'dispose', dir: path.basename(dir), released, processes: entry.pids.size });
+      if (ledgered.delete(dir)) ledger({ ev: 'dispose', dir: path.basename(dir), released, processes: pidCount });
       live.delete(dir);
     },
   };
@@ -225,7 +234,10 @@ export function dirSize(dir) {
   return bytes;
 }
 
-export const norm = (p) => path.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
+export const norm = (p) => {
+  const cleaned = path.resolve(p).replace(/[\\/]+$/, '');
+  return process.platform === 'linux' ? cleaned : cleaned.toLowerCase();
+};
 
 // Root browser processes (and their command lines) as [{pid, commandLine}].
 export function listBrowserProcesses(names = BROWSER_NAMES) {

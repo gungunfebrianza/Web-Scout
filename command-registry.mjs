@@ -89,8 +89,23 @@ export const COMMAND_TYPES = {
 
 export const CLEANUP_KINDS = ['put', 'putMany', 'delete', 'deleteMany', 'clear'];
 
-function typesWith(flag) {
-  return new Set(Object.entries(COMMAND_TYPES).filter(([, meta]) => meta[flag]).map(([type]) => type));
+// Relay-side logged actions (not dispatched to inject.js, so kept outside COMMAND_TYPES which stays
+// 1:1 with inject.js's handlers map). ALL_ACTION_TYPES unifies both so retention, redaction and
+// analytics can query one declarative registry instead of scattered hardcoded type sets.
+export const RELAY_ACTION_TYPES = {
+  'idb.diff': { prunableRead: true },
+  'idb.verify': { prunableRead: true },
+  'session.assert': { prunableRead: true },
+  'ai.ask': {},
+  'timeout.verify': { prunableRead: true },
+  'fs.patch': { mutating: true, strictCrvExempt: 'edits a source file on disk inside the self-repair scope dir' },
+  'repair.verify': {},
+};
+
+export const ALL_ACTION_TYPES = { ...COMMAND_TYPES, ...RELAY_ACTION_TYPES };
+
+function typesWith(flag, source = COMMAND_TYPES) {
+  return new Set(Object.entries(source).filter(([, meta]) => meta[flag]).map(([type]) => type));
 }
 
 export const MUTATING_TYPES = typesWith('mutating');
@@ -100,6 +115,12 @@ export const TIMEOUT_VERIFIABLE_TYPES = typesWith('timeoutVerifiable');
 export const READ_CACHEABLE_TYPES = typesWith('readCacheable');
 export const LONG_POLL_TYPES = typesWith('longPoll');
 export const AUTO_SCREENSHOT_ON_FAILURE_TYPES = typesWith('autoScreenshot');
+export const PRUNABLE_READ_TYPES = new Set(
+  Object.entries(ALL_ACTION_TYPES)
+    .filter(([, meta]) => !meta.mutating && (meta.readCacheable || meta.prunableRead || !meta.dispatch))
+    .map(([type]) => type),
+);
+export const HEAVY_RESULT_TYPES = new Set(['dom.screenshot', 'idb.dump', 'idb.snapshot']);
 
 // Problems a registry row can have on its own, independent of inject.js -
 // shared by command-registry.test.mjs so the rules live next to the data.

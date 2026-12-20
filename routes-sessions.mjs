@@ -1,6 +1,7 @@
 // The /sessions/* family of HTTP routes (create/end/list/get, trace, actions, token-report, snapshots, diffs, viz,
 // intents/import, replay, qa, console, net, verity-runs, report, cleanup, assert), split out of relay.mjs.
 // Everything the handlers need arrives in `d`. surfaces.test.mjs reads this file too.
+import fs from 'node:fs';
 import * as notices from './notices.mjs';
 
 export function sessionsRoutes(d) {
@@ -89,7 +90,7 @@ export function sessionsRoutes(d) {
       // confirmed real: a seed/verify/cleanup shape hand-rolled once in a
       // session is exactly the shape the NEXT phase needs again, and
       // `macro record` (which already exists) has no prompt pointing at it.
-      const replayableActionCount = dbApi.listActions(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
+      const replayableActionCount = dbApi.listSessionActionMeta(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
       // Computed before endSession/dropSessionMemory - listActions works on an ended
       // session too, but this reads naturally as "one last look at what this session did".
       const emergentFriction = emergentFrictionForSession(sessionId);
@@ -120,7 +121,18 @@ export function sessionsRoutes(d) {
         notices.reportCommand(sessionId),
         notices.checkCommand(),
       ];
-      return { ...session, replayableActionCount, savingsReceipt, ...(emergentFriction.length ? { emergentFriction } : {}), ...(resolveSuggestions.length ? { resolveSuggestions } : {}), ...(appliedResolutions.length ? { appliedResolutions } : {}), next };
+      const warnings = [];
+      try {
+        const mf = typeof endBody?.manifestPath === 'string' && endBody.manifestPath
+          ? endBody.manifestPath
+          : path.join(process.cwd(), '.webscout-crv-manifest.json');
+        if (fs.existsSync(mf)) {
+          const parsed = JSON.parse(fs.readFileSync(mf, 'utf8'));
+          const leftover = (parsed?.entries ?? []).reduce((n, e) => n + (e?.ids?.length ?? 0), 0);
+          if (leftover > 0) warnings.push(`uncleaned ${path.basename(mf)} has ${leftover} seeded row(s) - run "crv cleanup" to remove synthetic test data`);
+        }
+      } catch { /* best-effort */ }
+      return { ...session, replayableActionCount, savingsReceipt, ...(emergentFriction.length ? { emergentFriction } : {}), ...(resolveSuggestions.length ? { resolveSuggestions } : {}), ...(appliedResolutions.length ? { appliedResolutions } : {}), ...(warnings.length ? { warnings } : {}), next };
     },
   },
   { method: 'GET', pattern: /^\/sessions$/, handler: async () => dbApi.listSessions() },
@@ -313,6 +325,12 @@ export function sessionsRoutes(d) {
       }
       broadcastUpdate('action', session.id);
       const reproduced = Boolean(original && now && now.index === plan.length - 1 && now.type === original.type && now.errorClass === original.errorClass);
+      const next = [];
+      if (original && !reproduced && !now) {
+        const lastStep = plan[plan.length - 1];
+        const target = lastStep ? friction.frictionTarget(lastStep.type, lastStep.params ?? {}, null) : null;
+        if (target?.value) next.push(notices.fixedCommand(friction.typeFamily(lastStep.type), target.value));
+      }
       return {
         dryRun: false, sourceSession: { id: source.id, goal: source.goal }, steps: plan.length, ran: ran.length,
         reproduced, original, now,
@@ -322,6 +340,7 @@ export function sessionsRoutes(d) {
           : 'does NOT reproduce: every step, including the one that failed before, succeeded',
         results: ran,
         diff: friction.buildReplayDiff(compared),
+        ...(next.length ? { next } : {}),
       };
     },
   },
@@ -425,15 +444,37 @@ export function sessionsRoutes(d) {
         }
         const deleted = [];
         const failed = [];
+        const byStore = new Map();
         for (const w of pending) {
           if (w.key === undefined) { failed.push({ ...w, error: `store '${w.store}' keyPath '${w.keyPath}' not present on the added row - cannot derive a delete key` }); continue; }
-          try {
-            await withLoggedAction(sessionId, 'idb.delete', { store: w.store, key: w.key, via: 'cleanup', sinceSnapshotId: baseline.id }, () => dispatchCommand('idb.delete', { store: w.store, key: w.key }, COMMAND_TIMEOUT_MS, agentName), agentName);
-            deleted.push(w);
-          } catch (err) {
-            failed.push({ ...w, error: err.message });
+          if (!byStore.has(w.store)) byStore.set(w.store, []);
+          byStore.get(w.store).push(w);
+        }
+        for (const [store, items] of byStore) {
+          if (items.length > 1) {
+            const keys = items.map((w) => w.key);
+            try {
+              const startedAt = new Date().toISOString();
+              const batchRes = await dispatchCommand('idb.deleteMany', { store, keys }, COMMAND_TIMEOUT_MS, agentName);
+              dbApi.logAction({ sessionId, type: 'idb.deleteMany', params: { store, keys, via: 'cleanup', sinceSnapshotId: baseline.id }, result: batchRes, ok: true, error: null, startedAt, endedAt: new Date().toISOString(), agentName });
+              const failedSet = new Set((batchRes?.failedKeys ?? []).map((k) => JSON.stringify(k)));
+              for (const w of items) {
+                if (failedSet.has(JSON.stringify(w.key))) failed.push({ ...w, error: 'deleteMany failed for key' });
+                else deleted.push(w);
+              }
+              continue;
+            } catch { /* fall back to per-key delete below without logging a failed batch action */ }
+          }
+          for (const w of items) {
+            try {
+              await withLoggedAction(sessionId, 'idb.delete', { store: w.store, key: w.key, via: 'cleanup', sinceSnapshotId: baseline.id }, () => dispatchCommand('idb.delete', { store: w.store, key: w.key }, COMMAND_TIMEOUT_MS, agentName), agentName);
+              deleted.push(w);
+            } catch (err) {
+              failed.push({ ...w, error: err.message });
+            }
           }
         }
+        if (deleted.length) bumpMutationCounter(sessionId);
         broadcastUpdate('action', sessionId);
         return {
           dryRun: false, mode: 'sinceSnapshotId', baselineSnapshotId: baseline.id, freshSnapshotId: freshSnap.id,
@@ -482,14 +523,36 @@ export function sessionsRoutes(d) {
       }
       const deleted = [];
       const failed = [];
+      const byStore = new Map();
       for (const w of pending) {
-        try {
-          await withLoggedAction(sessionId, 'idb.delete', { store: w.store, key: w.key, via: 'cleanup' }, () => dispatchCommand('idb.delete', { store: w.store, key: w.key }, COMMAND_TIMEOUT_MS, agentName), agentName);
-          deleted.push(w);
-        } catch (err) {
-          failed.push({ ...w, error: err.message });
+        if (!byStore.has(w.store)) byStore.set(w.store, []);
+        byStore.get(w.store).push(w);
+      }
+      for (const [store, items] of byStore) {
+        if (items.length > 1) {
+          const keys = items.map((w) => w.key);
+          try {
+            const startedAt = new Date().toISOString();
+            const batchRes = await dispatchCommand('idb.deleteMany', { store, keys }, COMMAND_TIMEOUT_MS, agentName);
+            dbApi.logAction({ sessionId, type: 'idb.deleteMany', params: { store, keys, via: 'cleanup' }, result: batchRes, ok: true, error: null, startedAt, endedAt: new Date().toISOString(), agentName });
+            const failedSet = new Set((batchRes?.failedKeys ?? []).map((k) => JSON.stringify(k)));
+            for (const w of items) {
+              if (failedSet.has(JSON.stringify(w.key))) failed.push({ ...w, error: 'deleteMany failed for key' });
+              else deleted.push(w);
+            }
+            continue;
+          } catch { /* fall back to per-key delete below without logging a failed batch action */ }
+        }
+        for (const w of items) {
+          try {
+            await withLoggedAction(sessionId, 'idb.delete', { store: w.store, key: w.key, via: 'cleanup' }, () => dispatchCommand('idb.delete', { store: w.store, key: w.key }, COMMAND_TIMEOUT_MS, agentName), agentName);
+            deleted.push(w);
+          } catch (err) {
+            failed.push({ ...w, error: err.message });
+          }
         }
       }
+      if (deleted.length) bumpMutationCounter(sessionId);
       broadcastUpdate('action', sessionId);
       return {
         dryRun: false, mode: 'actionLog',
@@ -534,7 +597,8 @@ export function sessionsRoutes(d) {
       }
       function rowsMatching(rows, where) {
         if (!where) return rows;
-        return rows.filter((r) => Object.entries(where).every(([k, v]) => JSON.stringify(r?.[k]) === JSON.stringify(v)));
+        const pairs = Object.entries(where).map(([k, v]) => [k, JSON.stringify(v)]);
+        return rows.filter((r) => pairs.every(([k, expected]) => JSON.stringify(r?.[k]) === expected));
       }
 
       const { result: results, actionId } = await withLoggedAction(sessionId, 'session.assert', { checks }, async () => {

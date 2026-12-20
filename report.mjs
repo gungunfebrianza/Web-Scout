@@ -18,12 +18,12 @@ function mdEscapeBlock(v) {
 // instead of nested <div>s. `id` is a step's primary action id (see session-viz.mjs's shapeEpisode);
 // childrenOf keys are the same ids, so a plain object lookup (numeric id, string key - JS coerces)
 // walks it without needing a Map.
-function causalityLines(viz, id, depth, out) {
-  const node = viz.causality.nodes.find((n) => n.id === id);
+function causalityLines(viz, id, depth, out, nodeMap) {
+  const node = nodeMap.get(id);
   if (!node) return;
   const kind = node.causedBy ? ` _(${node.causedBy.kind})_` : '';
   out.push(`${'  '.repeat(depth)}- #${node.id} ${mdEscapeCell(node.type)}${node.target ? ` ${mdEscapeCell(node.target)}` : ''}${node.ok ? '' : ' **FAILED**'}${kind}`);
-  for (const childId of viz.causality.childrenOf[id] ?? []) causalityLines(viz, childId, depth + 1, out);
+  for (const childId of viz.causality.childrenOf[id] ?? []) causalityLines(viz, childId, depth + 1, out, nodeMap);
 }
 
 // Text/table form of the round-2 dashboard visualizations (session-viz.mjs) - swimlane/state
@@ -55,8 +55,13 @@ function buildVizSection(viz) {
     lines.push('_No causal chains - nothing here is a retry, a recovery, or an immediate verify (see Episodes above for the full step list)._');
   } else {
     const out = [];
-    for (const rootId of viz.causality.roots) causalityLines(viz, rootId, 0, out);
+    const nodeMap = new Map(viz.causality.nodes.map((n) => [n.id, n]));
+    for (const rootId of viz.causality.roots) causalityLines(viz, rootId, 0, out, nodeMap);
     lines.push(...out);
+  }
+  if (viz.recordedRepairEdges?.length) {
+    lines.push('', 'Recorded self-repair edges:');
+    for (const e of viz.recordedRepairEdges) lines.push(`- #${e.from} → #${e.to} \`${mdEscapeCell(e.kind)}\``);
   }
   lines.push('');
 
@@ -69,8 +74,8 @@ function buildVizSection(viz) {
     lines.push('_No page navigation detected (dom.click\'s own before/after href is the only navigation signal this tool captures)._');
   } else {
     lines.push(`${viz.routeMachine.stats.routes} page(s), ${viz.routeMachine.stats.navigations} navigation(s), ${viz.routeMachine.stats.revisits} return(s) to a page already seen.`);
-    lines.push('', '| Page | Visits |', '|---|---|');
-    for (const n of viz.routeMachine.nodes) lines.push(`| ${mdEscapeCell(n.route)} | ${n.visits} |`);
+    lines.push('', '| ID | Page | Visits |', '|---|---|---|');
+    for (const n of viz.routeMachine.nodes) lines.push(`| ${mdEscapeCell(n.id)} | ${mdEscapeCell(n.route)} | ${n.visits} |`);
     lines.push('', '| Transition | Count |', '|---|---|');
     for (const e of viz.routeMachine.edges) lines.push(`| ${mdEscapeCell(e.from)} → ${mdEscapeCell(e.to)} | ${e.count} |`);
   }

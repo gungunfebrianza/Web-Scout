@@ -82,7 +82,7 @@ export async function listBrowserProcessesAsync() {
     const out = await run('ps', ['-eo', 'pid=,ppid=,args=']);
     return out.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter(Boolean)
       .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), commandLine: m[3] }))
-      .filter((p) => /(chrome|chromium|msedge|microsoft-edge)/i.test(p.commandLine.split(' ')[0]));
+      .filter((p) => /(chrome|chromium|msedge|microsoft-edge)/i.test(p.commandLine));
   } catch { return []; }
 }
 
@@ -129,21 +129,27 @@ export async function scanScratchDirs({ baseDir = scratchRoot(), includeForeign 
   return rows.sort((a, b) => b.bytes - a.bytes);
 }
 
-// Browsers whose --user-data-dir is one of OUR scratch profile dirs and that are orphaned: either their parent is
-// gone, or the dir's marker owner is dead. A browser the user opened (no such dir) is never listed.
+// Browsers whose --user-data-dir is one of OUR headless scratch profile dirs and that are orphaned:
+// operator CRV tabs (webscout-crv-tab-profile-*) and headed windows are never orphans. When an owner
+// marker exists, the marker's pid is authoritative (Windows msedge.exe is a trampoline whose ppid exits
+// within 1s even while the browser is alive); only unmarked headless profiles fall back to ppid.
 export function findOrphanBrowsers(procs, { baseDir = scratchRoot() } = {}) {
   const base = norm(baseDir);
   const out = [];
   for (const p of procs) {
     if (/--type=/.test(p.commandLine)) continue; // child process; the root carries the profile name
+    if (!/--headless/.test(p.commandLine)) continue; // never classify headed/operator windows as orphans
     const udd = userDataDir(p.commandLine);
     if (!udd) continue;
     const name = path.basename(udd);
+    if (name.startsWith('webscout-crv-tab-profile-')) continue;
     if (norm(path.dirname(udd)) !== base || !PREFIXES.some((x) => name.startsWith(x))) continue;
     const marker = readMarker(udd);
-    const parentDead = !isPidAlive(p.ppid);
-    const ownerDead = marker ? !isPidAlive(marker.pid) : false;
-    if (parentDead || ownerDead) out.push({ pid: p.pid, ppid: p.ppid, dir: name, reason: ownerDead ? 'owner dead' : 'parent dead' });
+    if (marker?.pid) {
+      if (!isPidAlive(marker.pid)) out.push({ pid: p.pid, ppid: p.ppid, dir: name, reason: 'owner dead' });
+    } else if (!isPidAlive(p.ppid)) {
+      out.push({ pid: p.pid, ppid: p.ppid, dir: name, reason: 'parent dead' });
+    }
   }
   return out;
 }
@@ -314,11 +320,16 @@ export function cleanupScratch({ dryRun = true, confirm = false, dirs = null, ba
   const only = Array.isArray(dirs) && dirs.length ? new Set(dirs.map(String)) : null;
   const opts = { baseDir, ...(only ? { only } : {}) };
   let note;
+  let r;
   if (!dryRun && !confirm) {
     const preview = sweepStale({ ...opts, dryRun: true });
-    if (preview.removed.length > CONFIRM_ABOVE) { dryRun = true; note = `${preview.removed.length} dirs exceeds ${CONFIRM_ABOVE}: nothing deleted. Review this preview, then confirm.`; }
+    if (preview.removed.length > CONFIRM_ABOVE) {
+      dryRun = true;
+      note = `${preview.removed.length} dirs exceeds ${CONFIRM_ABOVE}: nothing deleted. Review this preview, then confirm.`;
+      r = preview;
+    }
   }
-  const r = sweepStale({ ...opts, dryRun });
+  if (!r) r = sweepStale({ ...opts, dryRun });
   if (!dryRun) resetHostHealthCache();
   return { ...r, removed: r.removed.map((x) => ({ name: path.basename(x.dir), bytes: x.bytes })), needsConfirm: !!note, ...(note ? { note } : {}) };
 }
@@ -328,7 +339,14 @@ export async function killOrphans({ pids = null, baseDir = scratchRoot() } = {})
   const orphans = findOrphanBrowsers(await listBrowserProcessesAsync(), { baseDir });
   const want = Array.isArray(pids) && pids.length ? new Set(pids.map(Number)) : null;
   const killed = [];
-  for (const o of orphans) { if (want && !want.has(o.pid)) continue; killTree(o.pid); killed.push(o.pid); }
+  for (const o of orphans) {
+    if (want && !want.has(o.pid)) continue;
+    // Re-verify process still exists and is a web-scout browser before killing (guards PID reuse).
+    const fresh = findOrphanBrowsers(await listBrowserProcessesAsync(), { baseDir });
+    if (!fresh.some((f) => f.pid === o.pid && f.dir === o.dir)) continue;
+    killTree(o.pid);
+    killed.push(o.pid);
+  }
   resetHostHealthCache();
   return { killed, requested: want ? [...want] : 'all', skipped: want ? [...want].filter((p) => !killed.includes(p)) : [] };
 }
@@ -338,7 +356,7 @@ export function hostFrictionItems(h) {
   if (!h) return [];
   const items = [];
   const mb = Math.round(h.scratchBytes / MB);
-  if (h.orphanBrowsers.length) items.push({ kind: 'orphanBrowsers', severity: 60 + h.orphanBrowsers.length, summary: `${h.orphanBrowsers.length} orphan browser process(es) still hold web-scout scratch profiles (pids ${h.orphanBrowsers.slice(0, 5).map((o) => o.pid).join(', ')}) - kill them from the dashboard Host health panel or run "scratch cleanup"` });
+  if (h.orphanBrowsers.length) items.push({ kind: 'orphanBrowsers', severity: 60 + h.orphanBrowsers.length, summary: `${h.orphanBrowsers.length} orphan browser process(es) still hold web-scout scratch profiles (pids ${h.orphanBrowsers.slice(0, 5).map((o) => o.pid).join(', ')}) - kill them from the dashboard Host health panel or run "browsers --kill"` });
   if (h.levels.dirs !== 'ok' || h.levels.mb !== 'ok' || h.levels.reclaimable === 'crit') items.push({ kind: 'scratchLeak', severity: 20 + h.metrics.dirs, summary: `${h.metrics.dirs} web-scout scratch dir(s) using ${mb} MB in ${h.root}, ${h.staleDirs} reclaimable - run "scratch cleanup --dry-run"` });
   if (h.levels.freeGb !== 'ok' && h.levels.freeGb !== 'unknown') items.push({ kind: 'lowDisk', severity: 70, summary: `only ${h.metrics.freeGb} GB free on the drive holding ${h.root} - a browser launch may fail or fill it` });
   return items;

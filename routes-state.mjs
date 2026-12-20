@@ -1,7 +1,9 @@
 // The /state/* family of HTTP routes (snapshot, snapshots/:id, diff, diffs/:id, verify, restore), split out of relay.mjs.
 // Everything the handlers need arrives in `d`. surfaces.test.mjs reads this file too.
+import { diffToExpect } from './crv-verify.mjs';
+
 export function stateRoutes(d) {
-  const { broadcastUpdate, COMMAND_TIMEOUT_MS, computeDiff, dbApi, DEFAULT_AGENT, dispatchCommand, HttpError, readJsonBody, requireActiveSession, SNAPSHOT_TIMEOUT_MS, summarizeDiff, verifyAgainstBaseline, withLoggedAction } = d;
+  const { broadcastUpdate, bumpMutationCounter, COMMAND_TIMEOUT_MS, computeDiff, dbApi, DEFAULT_AGENT, dispatchCommand, HttpError, readJsonBody, requireActiveSession, SNAPSHOT_TIMEOUT_MS, summarizeDiff, verifyAgainstBaseline, withLoggedAction } = d;
   return [
   {
     method: 'POST',
@@ -17,7 +19,9 @@ export function stateRoutes(d) {
       const saved = dbApi.saveSnapshot({ sessionId: session.id, actionId, stores: result.stores, agentName, goldenName, where });
       broadcastUpdate('action', session.id);
       broadcastUpdate('snapshot', session.id);
-      return { id: saved.id, takenAt: saved.takenAt, counts: saved.counts, byteSize: saved.byteSize, agentName: saved.agentName, goldenName: saved.goldenName, where: saved.where };
+      const reply = { id: saved.id, takenAt: saved.takenAt, counts: saved.counts, byteSize: saved.byteSize, agentName: saved.agentName, goldenName: saved.goldenName, where: saved.where };
+      try { dbApi.setActionDelivered(actionId, JSON.stringify(reply).length); } catch { /* best-effort */ }
+      return reply;
     },
   },
   { method: 'GET', pattern: /^\/state\/snapshots\/(\d+)$/, handler: async (_req, m) => dbApi.getSnapshot(Number(m[1])) },
@@ -59,6 +63,7 @@ export function stateRoutes(d) {
       const saved = dbApi.saveDiff({ sessionId: session.id, actionId, fromId: idA, toId: idB, summary: result.summary, diff: result.diff, servedFromDiffId: cached ? cached.id : null });
       broadcastUpdate('action', session.id);
       broadcastUpdate('diff', session.id);
+      const suggestedExpect = body.toExpect === true ? diffToExpect(result.summary, result.diff) : undefined;
       if (cached) {
         // The full diff is still SAVED (GET /diffs/:id has it, unabridged -
         // data integrity for anyone who later wants full detail) but
@@ -66,9 +71,11 @@ export function stateRoutes(d) {
         // already has it (it's identical to diff #cached.id), so re-sending
         // it here would be pure waste. `diff: undefined` drops the key from
         // the JSON response (JSON.stringify skips undefined properties).
-        return { ...saved, diff: undefined, fromCache: true, cachedFromDiffId: cached.id, note: `identical content to diff #${cached.id} - full diff omitted here (nothing changed since), not recomputed or re-sent. Fetch diff #${cached.id} (GET /diffs) for full detail if genuinely needed.` };
+        const reply = { ...saved, diff: undefined, fromCache: true, cachedFromDiffId: cached.id, ...(suggestedExpect ? { suggestedExpect } : {}), note: `identical content to diff #${cached.id} - full diff omitted here (nothing changed since), not recomputed or re-sent. Fetch diff #${cached.id} (GET /diffs) for full detail if genuinely needed.` };
+        try { dbApi.setActionDelivered(actionId, JSON.stringify(reply).length); } catch { /* best-effort */ }
+        return reply;
       }
-      return saved;
+      return suggestedExpect ? { ...saved, suggestedExpect } : saved;
     },
   },
   {
@@ -128,19 +135,39 @@ export function stateRoutes(d) {
       if (!stores.length) throw new HttpError(400, `snapshot ${snapshot.id} has no stores to restore`);
       const restored = {};
       const failed = [];
+      let anyRestored = false;
       for (const store of stores) {
         const rows = snapshot.stores[store].rows || [];
         let count = 0;
+        // Fast path: batch via idb.putMany when restoring multiple rows, falling back to
+        // per-row idb.put on any error without polluting the action log with a failed batch row.
+        if (rows.length > 1) {
+          try {
+            const startedAt = new Date().toISOString();
+            const batchRes = await dispatchCommand('idb.putMany', { store, rows }, SNAPSHOT_TIMEOUT_MS, agentName);
+            dbApi.logAction({ sessionId: session.id, type: 'idb.putMany', params: { store, rows, via: 'restore', snapshotId: snapshot.id }, result: batchRes, ok: true, error: null, startedAt, endedAt: new Date().toISOString(), agentName });
+            const batchFailed = Array.isArray(batchRes?.failed) ? batchRes.failed : [];
+            count = rows.length - batchFailed.length;
+            for (const f of batchFailed) failed.push({ store, error: f?.error ?? 'putMany row failed', row: f?.row ?? f });
+            if (count > 0) anyRestored = true;
+            restored[store] = count;
+            continue;
+          } catch {
+            // Fall back to per-row puts below so a single bad row or an older/mock agent without idb.putMany still works.
+          }
+        }
         for (const row of rows) {
           try {
             await withLoggedAction(session.id, 'idb.put', { store, row, via: 'restore', snapshotId: snapshot.id }, () => dispatchCommand('idb.put', { store, row }, COMMAND_TIMEOUT_MS, agentName), agentName);
             count += 1;
+            anyRestored = true;
           } catch (err) {
             failed.push({ store, error: err.message, row });
           }
         }
         restored[store] = count;
       }
+      if (anyRestored && typeof bumpMutationCounter === 'function') bumpMutationCounter(session.id);
       broadcastUpdate('action', session.id);
       return {
         snapshotId: snapshot.id, goldenName: snapshot.golden_name ?? undefined, restored, failed,

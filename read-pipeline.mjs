@@ -80,6 +80,27 @@ export function budgetLevel(limit, used) {
 }
 
 const tok = (bytes) => baselineTokens(bytes);
+const isPlain = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const DELIVERED_CACHE_MAX = 64;
+const MAX_TRAIL_KEYS = 256;
+
+function setBoundedMap(map, key, value, max) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedSet(set, key, max) {
+  if (set.has(key)) set.delete(key);
+  set.add(key);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    set.delete(oldest);
+  }
+}
 
 // leanGuardTokens is a parameter only so trace.mjs can sweep it; the relay uses the default.
 export function createReadPipeline({ bump, now = () => Date.now(), leanGuardTokens = LEAN_GUARD_TOKENS }) {
@@ -121,28 +142,28 @@ export function createReadPipeline({ bump, now = () => Date.now(), leanGuardToke
     if (scopable && narrowed && trail.pendingScope.has(target)) { trail.pendingScope.delete(target); noteAdopted(trail, 'scope', 0); }
 
     if (scopable && narrowed) {
-      trail.scopedAt.set(target, t);
-      trail.lastScope.set(target, scopeOf(type, params));
+      setBoundedMap(trail.scopedAt, target, t, MAX_TRAIL_KEYS);
+      setBoundedMap(trail.lastScope, target, scopeOf(type, params), MAX_TRAIL_KEYS);
     } else if (scopable && fullDelivery && trail.scopedAt.has(target)) {
-      trail.reReads.set(target, (trail.reReads.get(target) ?? 0) + 1);
+      setBoundedMap(trail.reReads, target, (trail.reReads.get(target) ?? 0) + 1, MAX_TRAIL_KEYS);
       const big = tok(outBytes) >= HINT_MIN_TOKENS;
       if (big && (trail.reReads.get(target) ?? 0) >= 2 && !trail.hinted.has(`reuse:${target}`) && mayHint(trail, 'reuse')) {
-        trail.hinted.add(`reuse:${target}`);
-        trail.pendingReuse.set(cacheKey, 'reuse');
+        addBoundedSet(trail.hinted, `reuse:${target}`, MAX_TRAIL_KEYS);
+        setBoundedMap(trail.pendingReuse, cacheKey, 'reuse', MAX_TRAIL_KEYS);
         hint = issue('reuse', `this ${type} target was read in full again after being scoped (${trail.reReads.get(target)} times this session, ~${tok(outBytes)} tokens each). Scoping is not answering it - use --delta (only what changed since your last read) or --table (keys stated once) for these full reads.`);
       } else if (big && !trail.hinted.has(`scope:${target}`) && mayHint(trail, 'scope')) {
-        trail.hinted.add(`scope:${target}`);
-        trail.pendingScope.add(target);
+        addBoundedSet(trail.hinted, `scope:${target}`, MAX_TRAIL_KEYS);
+        addBoundedSet(trail.pendingScope, target, MAX_TRAIL_KEYS);
         hint = issue('scope', `this unscoped ${type} read cost ~${tok(outBytes)} tokens; earlier this session you read the same target with ${JSON.stringify(trail.lastScope.get(target))}. Reuse that scope unless you need everything.`);
       }
     }
 
     if (hit && fullDelivery) {
       const n = (trail.fullHits.get(cacheKey) ?? 0) + 1;
-      trail.fullHits.set(cacheKey, n);
+      setBoundedMap(trail.fullHits, cacheKey, n, MAX_TRAIL_KEYS);
       if (!hint && n >= REUSE_HINT_AFTER_FULL_HITS && tok(outBytes) >= HINT_MIN_TOKENS && !trail.hinted.has(`hit:${cacheKey}`) && mayHint(trail, 'hit')) {
-        trail.hinted.add(`hit:${cacheKey}`);
-        trail.pendingReuse.set(cacheKey, 'hit');
+        addBoundedSet(trail.hinted, `hit:${cacheKey}`, MAX_TRAIL_KEYS);
+        setBoundedMap(trail.pendingReuse, cacheKey, 'hit', MAX_TRAIL_KEYS);
         hint = issue('hit', `this identical read has now been served from the relay cache ${n} times and re-delivered in full each time (~${tok(outBytes)} tokens each). Add --if-changed and an unchanged repeat becomes a one-line pointer.`);
       }
     }
@@ -159,7 +180,8 @@ export function createReadPipeline({ bump, now = () => Date.now(), leanGuardToke
     const trail = trailFor(sessionId);
     const target = `${agentName}::${type}::${readTargetKey(type, params)}`;
     const fullBytes = sizeOf(full);
-    const base = hit ? { ...full, __cacheHit: true, __cachedAt: entry?.cachedAt } : full;
+    const base = hit && isPlain(full) ? { ...full, __cacheHit: true, __cachedAt: entry?.cachedAt } : full;
+    const baseBytes = base === full ? fullBytes : sizeOf(base);
     const previous = held.get(cacheKey);
     const guardTokens = [budget?.guardTokens, envGuardTokens, leanOn ? leanGuardTokens : null].filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b)[0] ?? null;
     let out = null;
@@ -175,27 +197,29 @@ export function createReadPipeline({ bump, now = () => Date.now(), leanGuardToke
 
     if (!out && opts.peek) {
       const peek = peekSummary(type, full, { estBytes: fullBytes, estTokens: tok(fullBytes) });
-      peek.estTokensBand = [baselineBand(fullBytes, kindForType(type)).low, baselineBand(fullBytes, kindForType(type)).high];
+      const band = baselineBand(fullBytes, kindForType(type));
+      peek.estTokensBand = [band.low, band.high];
       if (sizeOf(peek) < fullBytes) { out = peek; mode = 'peek'; }
     }
     if (!out && !opts.noGuard && guardTokens && tok(fullBytes) > guardTokens) {
       const peek = peekSummary(type, full, { estBytes: fullBytes, estTokens: tok(fullBytes), guarded: true, guardTokens });
-      peek.estTokensBand = [baselineBand(fullBytes, kindForType(type)).low, baselineBand(fullBytes, kindForType(type)).high];
+      const band = baselineBand(fullBytes, kindForType(type));
+      peek.estTokensBand = [band.low, band.high];
       if (sizeOf(peek) < fullBytes) { out = peek; mode = 'guard'; }
     }
     if (!out && (opts.table || (budget && budget.level !== 'ok'))) {
       const t = tabulate(base);
-      if (t.changed && sizeOf(t.result) < sizeOf(base)) { out = t.result; mode = 'table'; }
+      if (t.changed && sizeOf(t.result) < baseBytes) { out = t.result; mode = 'table'; }
     }
     if (!out) out = base;
-    const outBytes = sizeOf(out);
+    const outBytes = out === base ? baseBytes : sizeOf(out);
 
-    // what the caller can now be said to hold
-    if (mode === 'full' || mode === 'table') held.set(cacheKey, { result: full, actionId: actionId ?? entry?.actionId });
-    else if (mode === 'delta') held.set(cacheKey, { result: full, actionId });
+    // what the caller can now be said to hold (bounded LRU per session so long sessions stay flat in memory)
+    if (mode === 'full' || mode === 'table') setBoundedMap(held, cacheKey, { result: full, actionId: actionId ?? entry?.actionId }, DELIVERED_CACHE_MAX);
+    else if (mode === 'delta') setBoundedMap(held, cacheKey, { result: full, actionId }, DELIVERED_CACHE_MAX);
 
     // ledger: bytes the caller was spared, measured against what this call would have delivered
-    const spared = Math.max(0, (hit ? sizeOf(base) : fullBytes) - outBytes);
+    const spared = Math.max(0, baseBytes - outBytes);
     if (mode === 'pointer') bump('unchangedPointer', spared);
     else if (mode === 'delta') bump('deltaRead', spared);
     else if (mode === 'peek') bump('peek', spared);

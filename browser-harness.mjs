@@ -125,20 +125,38 @@ async function wireSession(ws) {
   let id = 0;
   const pending = new Map();
   const errors = [];
+  const rejectAll = (reason) => {
+    for (const [, p] of pending) p.reject(new Error(reason));
+    pending.clear();
+  };
+  ws.onclose = () => rejectAll('CDP websocket closed');
+  ws.onerror = () => rejectAll('CDP websocket error');
   ws.onmessage = (e) => {
-    const m = JSON.parse(e.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (m.id && pending.has(m.id)) { pending.get(m.id).resolve(m); pending.delete(m.id); }
     if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
     if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') errors.push(`console.error: ${m.params.args.map((a) => a.value ?? a.description).join(' ')}`);
   };
-  const call = (method, params = {}) => new Promise((resolve) => { const i = (id += 1); pending.set(i, resolve); ws.send(JSON.stringify({ id: i, method, params })); });
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    if (ws.readyState !== WebSocket.OPEN) { reject(new Error(`CDP websocket not open (${method})`)); return; }
+    const i = (id += 1);
+    pending.set(i, { resolve, reject });
+    try { ws.send(JSON.stringify({ id: i, method, params })); } catch (err) { pending.delete(i); reject(err); }
+  });
   const evaluate = async (expression) => (await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result?.result?.value;
   await call('Runtime.enable');
   await call('Page.enable');
   return { call, evaluate, errors };
 }
 
-const withTimeout = (p, ms) => Promise.race([p, new Promise((resolve) => setTimeout(() => resolve(null), ms))]);
+const withTimeout = (p, ms, onTimeout) => {
+  let timer;
+  return Promise.race([
+    p.finally(() => clearTimeout(timer)),
+    new Promise((resolve) => { timer = setTimeout(() => { try { onTimeout?.(); } catch { /* ignore */ } resolve(null); }, ms); }),
+  ]);
+};
 
 // --- shared browser (WEBSCOUT_SHARED_BROWSER=1) ------------------------------------------
 // One headless browser for every run on the machine instead of one per launchBrowser() call.
@@ -170,19 +188,27 @@ async function ensureSharedBrowser(browserPath) {
     sweepQuietly();
     const port = await freePort();
     const profile = createScratchDir('webscout-browser-profile-');
-    const args = ['--headless=new', '--disable-gpu', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, ...SLIM_FLAGS, '--window-size=1500,1400', 'about:blank'];
-    const job = await spawnInJob(browserPath, args, {
-      ownerPid: 0, cpuPct: browserLimits().cpuPct, maxMs: envNum('WEBSCOUT_SHARED_MAX_MS', 4 * 60 * 60 * 1000),
-      idlePort: port, idleMs: envNum('WEBSCOUT_SHARED_IDLE_MS', 5 * 60 * 1000), detachHost: true,
-    });
-    setOwner(profile, job.hostPid); // the sweep reclaims the profile once the host is gone
-    let version = null;
-    for (let i = 0; i < 75 && !version; i += 1) { version = await cdpVersion(port); if (!version) await sleep(200); }
-    if (!version) { killPids([job.hostPid]); throw new Error('shared browser never exposed CDP'); }
-    const state = { port, hostPid: job.hostPid, profile, startedAt: new Date().toISOString() };
-    fs.writeFileSync(SHARED_STATE_FILE(), JSON.stringify(state));
-    browserLedger({ ev: 'launch', mode: 'shared-host', profile: path.basename(profile) });
-    return { ...state, version };
+    try {
+      const args = ['--headless=new', '--disable-gpu', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, ...SLIM_FLAGS, '--window-size=1500,1400', 'about:blank'];
+      const job = await spawnInJob(browserPath, args, {
+        ownerPid: 0, cpuPct: browserLimits().cpuPct, maxMs: envNum('WEBSCOUT_SHARED_MAX_MS', 4 * 60 * 60 * 1000),
+        idlePort: port, idleMs: envNum('WEBSCOUT_SHARED_IDLE_MS', 5 * 60 * 1000), detachHost: true,
+      });
+      setOwner(profile, job.hostPid); // the sweep reclaims the profile once the host is gone
+      let version = null;
+      for (let i = 0; i < 75 && !version; i += 1) { version = await cdpVersion(port); if (!version) await sleep(200); }
+      if (!version) { killPids([job.hostPid]); throw new Error('shared browser never exposed CDP'); }
+      const state = { port, hostPid: job.hostPid, profile, startedAt: new Date().toISOString() };
+      const stateFile = SHARED_STATE_FILE();
+      const tmpState = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpState, JSON.stringify(state));
+      fs.renameSync(tmpState, stateFile);
+      browserLedger({ ev: 'launch', mode: 'shared-host', profile: path.basename(profile) });
+      return { ...state, version };
+    } catch (err) {
+      try { fs.rmSync(profile, { recursive: true, force: true }); } catch { /* sweep will reclaim */ }
+      throw err;
+    }
   } finally {
     try { fs.rmSync(lock, { recursive: true, force: true }); } catch { /* next caller ages it out */ }
   }
@@ -193,8 +219,22 @@ async function attachShared(browserPath) {
   const bws = await openSocket(st.version.webSocketDebuggerUrl);
   let bid = 0;
   const bpending = new Map();
-  bws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.id && bpending.has(m.id)) { bpending.get(m.id)(m); bpending.delete(m.id); } };
-  const bcall = (method, params = {}) => withTimeout(new Promise((resolve) => { const i = (bid += 1); bpending.set(i, resolve); bws.send(JSON.stringify({ id: i, method, params })); }), 5000);
+  const clearBpending = () => { for (const [, resolve] of bpending) resolve(null); bpending.clear(); };
+  bws.onclose = clearBpending;
+  bws.onerror = clearBpending;
+  bws.onmessage = (e) => {
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (m.id && bpending.has(m.id)) { bpending.get(m.id)(m); bpending.delete(m.id); }
+  };
+  const bcall = (method, params = {}) => {
+    if (bws.readyState !== WebSocket.OPEN) return Promise.resolve(null);
+    const i = (bid += 1);
+    return withTimeout(new Promise((resolve) => {
+      bpending.set(i, resolve);
+      try { bws.send(JSON.stringify({ id: i, method, params })); } catch { bpending.delete(i); resolve(null); }
+    }), 5000, () => bpending.delete(i));
+  };
   let browserContextId = null;
   try {
     browserContextId = (await bcall('Target.createBrowserContext', { disposeOnDetach: true }))?.result?.browserContextId;
@@ -242,27 +282,36 @@ export async function launchBrowser(browserPath = findBrowser()) {
   const lowDisk = lowDiskWarning();
   if (lowDisk) process.stderr.write(`webscout: WARNING: ${lowDisk}\n`);
   const releaseSlot = await acquireSlot();
-  const cdpPort = await freePort();
-  const scratch = ownScratchDir(createScratchDir('webscout-browser-profile-'));
-  const profile = scratch.dir;
-  const args = ['--headless=new', '--disable-gpu', `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`, ...SLIM_FLAGS, '--window-size=1500,1400'];
-  if (process.platform === 'linux') args.push('--no-sandbox');
+  let scratch = null;
+  let cdpPort;
+  let profile;
   let mode = 'plain';
   let job = null;
   let child = null;
   let childExited = false;
-  if (jobHostPath()) {
-    try { job = await spawnInJob(browserPath, [...args, 'about:blank'], browserLimits()); mode = 'job'; } catch (err) { warn(`job object unavailable (${err.message}); using a plain spawn`); }
-  }
-  if (job) {
-    scratch.track(job.hostPid); // killing the host closes the job, which kills every browser process
-    scratch.guard(job.hostPid);
-  } else {
-    child = spawn(browserPath, [...args, 'about:blank'], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
-    child.once('exit', () => { childExited = true; });
-    try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
-    scratch.track(child.pid);
-    scratch.guard(child.pid); // browser dies with us even on SIGKILL
+  try {
+    cdpPort = await freePort();
+    scratch = ownScratchDir(createScratchDir('webscout-browser-profile-'));
+    profile = scratch.dir;
+    const args = ['--headless=new', '--disable-gpu', `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`, ...SLIM_FLAGS, '--window-size=1500,1400'];
+    if (process.platform === 'linux') args.push('--no-sandbox');
+    if (jobHostPath()) {
+      try { job = await spawnInJob(browserPath, [...args, 'about:blank'], browserLimits()); mode = 'job'; } catch (err) { warn(`job object unavailable (${err.message}); using a plain spawn`); }
+    }
+    if (job) {
+      scratch.track(job.hostPid); // killing the host closes the job, which kills every browser process
+      scratch.guard(job.hostPid);
+    } else {
+      child = spawn(browserPath, [...args, 'about:blank'], { stdio: 'ignore', windowsHide: true, detached: process.platform !== 'win32' });
+      child.once('exit', () => { childExited = true; });
+      try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* best effort */ }
+      scratch.track(child.pid);
+      scratch.guard(child.pid); // browser dies with us even on SIGKILL
+    }
+  } catch (setupErr) {
+    if (scratch) scratch.dispose();
+    releaseSlot();
+    throw setupErr;
   }
   browserLedger({ ev: 'launch', mode, profile: path.basename(profile) });
   const startedAt = Date.now();
@@ -303,7 +352,7 @@ export async function launchBrowser(browserPath = findBrowser()) {
   try {
     let targets = [];
     for (let i = 0; i < 75 && !targets.length; i += 1) {
-      try { targets = (await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json()).filter((t) => t.type === 'page'); } catch { /* not up yet */ }
+      try { targets = (await (await fetch(`http://127.0.0.1:${cdpPort}/json`, { signal: AbortSignal.timeout(2000) })).json()).filter((t) => t.type === 'page'); } catch { /* not up yet */ }
       if (!targets.length) await sleep(200);
     }
     if (!targets.length) throw new Error('browser never exposed a CDP page target');
@@ -353,8 +402,11 @@ export async function launchTab(url, { headless = false } = {}) {
   try { port = new URL(url).port || '0'; } catch { /* keep '0' - still a valid, if shared, profile key */ }
   const profile = path.join(os.tmpdir(), `webscout-crv-tab-profile-${port}`);
   fs.mkdirSync(profile, { recursive: true });
-  const args = ['--no-first-run', `--user-data-dir=${profile}`];
-  if (headless) args.push('--headless=new', '--disable-gpu');
+  const args = [...SLIM_FLAGS, `--user-data-dir=${profile}`];
+  if (headless) {
+    args.push('--headless=new', '--disable-gpu');
+    if (process.platform === 'linux') args.push('--no-sandbox');
+  }
   if (headless && jobHostPath()) {
     const maxLifetimeMs = envNum('WEBSCOUT_CRV_HEADLESS_MAX_MS', 2 * 60 * 60 * 1000);
     try {

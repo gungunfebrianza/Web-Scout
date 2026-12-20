@@ -34,7 +34,7 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 import {
-  request, BASE, setNoteStyle, netHistory, consoleHistory, verityHistory, pageFresh, buildVerityScenarioStub, runSuite, dbVersionCheck, waitForReconnect, snapshotSince, collectNotes, ensureFreshRelayForNewSession,
+  request, BASE, setNoteStyle, netHistory, consoleHistory, verityHistory, pageFresh, checkFreshFiles, buildVerityScenarioStub, runSuite, dbVersionCheck, waitForReconnect, snapshotSince, collectNotes, ensureFreshRelayForNewSession,
   manifestPath, readManifest, writeManifest,
 } from './client.mjs';
 import { describeFailureContext } from './friction.mjs';
@@ -97,7 +97,7 @@ const TOOLS = [
       + '  describe {tool?, action?} - the full help for one action (or a whole tool): usage text and the flag-to-param mapping\n'
       + '  agents {} - connected multi-tab agent names\n'
       + '  analytics {} - Friction Analytics: recurring failure patterns across ALL sessions\n'
-      + '  friction {sub, type?, selector?, store?, note?, id?, remediation?, description?, confirm?, days?, noticeDays?, readDays?, filter?, sort?, limit?, session?, since?, entries?, notice?, step?, sessions?, reviewBy?, for?, failOn?, state?} - sub: explain (why it warns), resolve|unresolve (mark fixed; type may also be macro|verity|type|cluster, selector = its id/label/command), list, session, targets (ranked; filter text, sort cost|fails|wasted|tokens|recent|oldest), notices (what agents were told; since = last id seen), next (steps a notice offered; step runs one, a write needs confirm), trend (type+selector: its rate per session; none: worse/better project-wide), regressions (fixed, failing again), issues (known-issues.json; entries imports, confirm writes), config, prune (days: result bodies; noticeDays; readDays; confirm applies), promote (candidate id; reviewBy = a date to re-check it; confirm writes), snooze|unsnooze|snoozes (quiet a target for 30m|12h|2d|1w, not fixed), check (CI gate: ok false if worsening|review|relapse; failOn picks), export|import (fixed+snoozed state; state = the export, confirm writes), review|renew|retire (known issues past reviewBy; id, reviewBy; confirm writes). Page commands (page.reload...): selector = origin or origin+path\n'
+      + '  friction {sub, type?, selector?, store?, note?, id?, remediation?, description?, confirm?, withRetry?, days?, noticeDays?, readDays?, filter?, sort?, limit?, session?, since?, entries?, notice?, step?, sessions?, reviewBy?, for?, failOn?, state?} - sub: explain, resolve|unresolve (mark fixed; type may also be macro|verity|type|cluster), list, session, targets (filter, sort cost|fails|wasted|tokens|recent|oldest), notices (since), next (steps a notice offered; step runs one, confirm writes), trend, regressions, issues (entries, confirm), config, prune (days, noticeDays, readDays, confirm), promote (id, reviewBy, withRetry, confirm), snooze|unsnooze|snoozes (for 30m|12h|2d|1w), check (failOn), export|import (state, confirm), review|renew|retire (id, reviewBy, confirm). Page commands: selector = origin\n'
       + '  search {q} - full-text search across every session\'s actions\n'
       + '  db_version_check {agent?, dbJsPath?} - js/db.js\'s DB_VERSION vs the tab\'s LIVE IndexedDB version; on drift also probes whether opening at the source version is blocked\n'
       + '  dashboard_url {} - the realtime dashboard URL (does not open a browser)\n'
@@ -108,7 +108,7 @@ const TOOLS = [
       status: () => request('GET', '/health', undefined, { autostart: false }),
       ping: (p) => request('POST', '/ping', { agent: p?.agent }),
       token_report: (p) => request('GET', p?.sessionId ? `/sessions/${p.sessionId}/token-report` : '/token-report'),
-      debug_state: (p) => sendCmd('debug.state', {}, p?.agent),
+      debug_state: (p) => sendCmd('debug.state', {}, p),
       describe: (p) => describeAction(p),
       agents: () => request('GET', '/agents'),
       analytics: () => request('GET', '/analytics'),
@@ -119,9 +119,18 @@ const TOOLS = [
         if (sub === 'config') return request('GET', '/friction/config');
         if (sub === 'session') return request('GET', '/friction/session');
         if (sub === 'targets') return request('GET', `/friction/targets?${new URLSearchParams({ ...(p.filter ? { q: p.filter } : {}), ...(p.sort ? { sort: p.sort } : {}), ...(p.limit ? { limit: String(p.limit) } : {}) })}`);
-        if (sub === 'notices') return request('GET', `/friction/notices?${new URLSearchParams({ ...(p.session !== undefined ? { session: String(p.session) } : {}), ...(p.since !== undefined ? { since: String(p.since) } : {}) })}`);
+        if (sub === 'notices') return request('GET', `/friction/notices?${new URLSearchParams({ ...(p.session !== undefined ? { session: String(p.session) } : {}), ...(p.since !== undefined ? { since: String(p.since) } : {}), ...(p.limit !== undefined ? { limit: String(p.limit) } : {}) })}`);
         if (sub === 'regressions') return request('GET', '/friction/regressions');
-        if (sub === 'next') return p.step === undefined ? request('GET', `/friction/next${p.notice !== undefined ? `?notice=${encodeURIComponent(String(p.notice))}` : ''}`) : request('POST', '/friction/next', { notice: p.notice, step: Number(p.step), confirm: p.confirm === true });
+        if (sub === 'next') {
+          if (p.step === undefined) {
+            const q = new URLSearchParams();
+            if (p.notice !== undefined) q.set('notice', String(p.notice));
+            if (p.session !== undefined) q.set('session', String(p.session));
+            const qs = q.toString();
+            return request('GET', `/friction/next${qs ? `?${qs}` : ''}`);
+          }
+          return request('POST', '/friction/next', { notice: p.notice, session: p.session, step: Number(p.step), confirm: p.confirm === true });
+        }
         if (sub === 'trend' && !p.type) return request('GET', `/friction/trend?${new URLSearchParams({ ...(p.sessions ? { sessions: String(p.sessions) } : {}) })}`);
         if (sub === 'trend') return request('GET', `/friction/trend?${new URLSearchParams({ type: p.type, ...(p.selector ? { selector: p.selector } : {}), ...(p.store ? { store: p.store } : {}), ...(p.sessions ? { sessions: String(p.sessions) } : {}) })}`);
         if (sub === 'issues') return Array.isArray(p.entries) ? request('POST', '/known-issues/import', { entries: p.entries, confirm: p.confirm === true }) : request('GET', '/known-issues');
@@ -136,7 +145,7 @@ const TOOLS = [
         if (sub === 'retire') return request('POST', '/known-issues/retire', { id: requireField(p, 'id'), confirm: p.confirm === true });
         if (sub === 'prune') return request('POST', '/friction/prune', { days: p.days, noticeDays: p.noticeDays, readDays: p.readDays, confirm: p.confirm === true });
         if (sub === 'promote') {
-          return request('POST', '/known-issues/promote', { id: requireField(p, 'id'), remediation: p.remediation, description: p.description, signature: p.signature, reviewBy: p.reviewBy, confirm: p.confirm === true });
+          return request('POST', '/known-issues/promote', { id: requireField(p, 'id'), remediation: p.remediation, description: p.description, signature: p.signature, reviewBy: p.reviewBy, withRetry: p.withRetry === true || undefined, confirm: p.confirm === true });
         }
         if (sub !== 'explain' && sub !== 'resolve' && sub !== 'unresolve') throw new Error('params.sub must be explain|resolve|unresolve|list|session|targets|notices|next|trend|regressions|issues|config|prune|promote|snooze|unsnooze|snoozes|check|export|import|review|renew|retire');
         const target = { type: requireField(p, 'type'), selector: p.selector, store: p.store };
@@ -145,6 +154,7 @@ const TOOLS = [
         if (p.selector) q.set('selector', p.selector);
         if (p.store) q.set('store', p.store);
         if (p.agent) q.set('agent', p.agent);
+        if (p.session !== undefined) q.set('session', String(p.session));
         return request('GET', `/friction/explain?${q}`);
       },
       db_version_check: (p) => dbVersionCheck({ agent: p?.agent, dbJsPath: p?.dbJsPath }),
@@ -198,7 +208,10 @@ const TOOLS = [
           if (!health.active_session) throw new Error('no active session to end - pass params.id');
           id = health.active_session.id;
         }
-        const ended = await request('POST', `/sessions/${id}/end`, p?.applySuggestions ? { applySuggestions: true } : undefined);
+        const ended = await request('POST', `/sessions/${id}/end`, {
+          ...(p?.applySuggestions ? { applySuggestions: true } : {}),
+          manifestPath: manifestPath(),
+        });
         if (p?.trace) {
           try { ended.trace = await request('POST', `/sessions/${ended.id}/trace`); } catch (err) { ended.trace = { error: err.message }; }
         }
@@ -271,21 +284,21 @@ const TOOLS = [
       + 'Every action takes optional `agent` (multi-tab target name); click/fill/wait also take tryRecovery:true (retry once on the selector that reliably worked after this failure) and ackRisk:true.\n'
       + '+shape (every read action of dom/react/idb/net/console) = table?, ifChanged?, delta?, peek?, noGuard?: table: rows as {columns, rows:[[...]]}; ifChanged: {unchanged, sameAs} instead of an unchanged body; delta: that, or only what changed; peek: shape, size and a sample (full result stays cached); noGuard: bypass the token-budget guard and a lean session. ifChanged/delta only while the earlier result is still in your context.',
     actions: {
-      query: (p) => sendCmd('dom.query', { selector: requireField(p, 'selector'), full: !!p?.full, meta: !!p?.meta, pick: p?.pick }, p?.agent, readOpts(p)),
-      click: (p) => sendCmd('dom.click', { selector: requireField(p, 'selector'), nth: numOrUndef(p?.nth) }, p?.agent),
-      drag: (p) => sendCmd('dom.drag', { selector: requireField(p, 'selector'), to: requireField(p, 'to'), nth: numOrUndef(p?.nth), toNth: numOrUndef(p?.toNth) }, p?.agent),
-      fill: (p) => sendCmd('dom.fill', { selector: requireField(p, 'selector'), value: requireField(p, 'value'), nth: numOrUndef(p?.nth) }, p?.agent),
-      rect: (p) => sendCmd('dom.rect', { selector: requireField(p, 'selector') }, p?.agent, readOpts(p)),
-      style: (p) => sendCmd('dom.computedStyle', { selector: requireField(p, 'selector'), properties: p?.properties }, p?.agent, readOpts(p)),
-      wait: (p) => sendCmd('dom.wait', { selector: requireField(p, 'selector'), text: p?.text, timeoutMs: numOrUndef(p?.timeoutMs), changed: !!p?.changed, stable: !!p?.stable, stableCount: numOrUndef(p?.stableCount) }, p?.agent),
+      query: (p) => sendCmd('dom.query', { selector: requireField(p, 'selector'), full: !!p?.full, meta: !!p?.meta, pick: p?.pick }, p, readOpts(p)),
+      click: (p) => sendCmd('dom.click', { selector: requireField(p, 'selector'), nth: numOrUndef(p?.nth) }, p),
+      drag: (p) => sendCmd('dom.drag', { selector: requireField(p, 'selector'), to: requireField(p, 'to'), nth: numOrUndef(p?.nth), toNth: numOrUndef(p?.toNth) }, p),
+      fill: (p) => sendCmd('dom.fill', { selector: requireField(p, 'selector'), value: requireField(p, 'value'), nth: numOrUndef(p?.nth) }, p),
+      rect: (p) => sendCmd('dom.rect', { selector: requireField(p, 'selector') }, p, readOpts(p)),
+      style: (p) => sendCmd('dom.computedStyle', { selector: requireField(p, 'selector'), properties: p?.properties }, p, readOpts(p)),
+      wait: (p) => sendCmd('dom.wait', { selector: requireField(p, 'selector'), text: p?.text, timeoutMs: numOrUndef(p?.timeoutMs), changed: !!p?.changed, stable: !!p?.stable, stableCount: numOrUndef(p?.stableCount) }, p),
       click_wait: (p) => sendCmd('dom.clickWait', {
         selector: requireField(p, 'selector'), nth: numOrUndef(p?.nth), waitSelector: p?.waitSelector, text: p?.text,
         timeoutMs: numOrUndef(p?.timeoutMs), changed: !!p?.changed, stable: !!p?.stable, stableCount: numOrUndef(p?.stableCount),
-      }, p?.agent),
-      pick: (p) => sendCmd('dom.pick', { timeoutMs: numOrUndef(p?.timeoutMs) }, p?.agent),
-      settle: (p) => sendCmd('dom.settle', { selector: p?.selector, quietMs: numOrUndef(p?.quietMs), timeoutMs: numOrUndef(p?.timeoutMs) }, p?.agent),
+      }, p),
+      pick: (p) => sendCmd('dom.pick', { timeoutMs: numOrUndef(p?.timeoutMs) }, p),
+      settle: (p) => sendCmd('dom.settle', { selector: p?.selector, quietMs: numOrUndef(p?.quietMs), timeoutMs: numOrUndef(p?.timeoutMs) }, p),
       screenshot: async (p) => {
-        const result = await sendCmd('dom.screenshot', { selector: p?.selector }, p?.agent);
+        const result = await sendCmd('dom.screenshot', { selector: p?.selector }, p);
         if (p?.outPath) {
           const base64 = result.dataUrl.split(',')[1] ?? '';
           fs.writeFileSync(p.outPath, Buffer.from(base64, 'base64'));
@@ -293,7 +306,7 @@ const TOOLS = [
         }
         return { width: result.width, height: result.height, dataUrlLength: result.dataUrl.length, note: 'pass params.outPath to save as a PNG file' };
       },
-      extract_all: (p) => sendCmd('dom.extractAll', { selector: requireField(p, 'selector'), fields: p?.fields }, p?.agent, readOpts(p)),
+      extract_all: (p) => sendCmd('dom.extractAll', { selector: requireField(p, 'selector'), fields: p?.fields }, p, readOpts(p)),
     },
   },
   {
@@ -307,8 +320,8 @@ const TOOLS = [
       + 'before drilling into one level with inspect\n'
       + 'Both take optional `agent` (multi-tab target name).',
     actions: {
-      inspect: (p) => sendCmd('react.inspect', { selector: requireField(p, 'selector'), nth: numOrUndef(p?.nth), pick: p?.pick }, p?.agent, readOpts(p)),
-      tree: (p) => sendCmd('react.tree', { selector: requireField(p, 'selector'), nth: numOrUndef(p?.nth), maxDepth: numOrUndef(p?.maxDepth) }, p?.agent, readOpts(p)),
+      inspect: (p) => sendCmd('react.inspect', { selector: requireField(p, 'selector'), nth: numOrUndef(p?.nth), pick: p?.pick }, p, readOpts(p)),
+      tree: (p) => sendCmd('react.tree', { selector: requireField(p, 'selector'), nth: numOrUndef(p?.nth), maxDepth: numOrUndef(p?.maxDepth) }, p, readOpts(p)),
     },
   },
   {
@@ -321,12 +334,12 @@ const TOOLS = [
       + '  get {store, key, fields?, +shape} - single-key lookup (store.get), not a scan; fields: keep only those keys\n'
       + '  snapshot {stores?, golden?, where?, since?} - capture + PERSIST -> {id, counts}; golden names it a regression baseline; where scopes every store to matching rows (partial by construction). since: a baseline id - fresh snapshot of that baseline\'s stores returning ONLY what changed\n'
       + '  verify {baseline?, stores?, expect?, allowExtra?, samples?, verbose?} - the verify step of baseline -> action -> verify in ONE call: re-snapshots the baseline\'s stores, diffs, checks expect, replies pass/fail + rows only for failures. expect: "notes:+1,tags:same" (+N added, +N+ at least N, -N removed, ~N changed, same) or a JSON array; an unnamed changed store is "unexpected" and fails unless allowExtra; no expect = nothing may change. baseline: snapshot id, golden name, or omitted for the session\'s newest snapshot\n'
-      + '  crv_run {stores, type, params?, expect?, allowExtra?, samples?, verbose?} - snapshot, dispatch {type,params} (not idb.snapshot), verify (above) in one call; action failure fails the call\n'
-      + '  crv_preflight {stores?, selector?, plan?} - pre-CRV check: origin/staleness, DB drift, stores/selector exist, console errors (+ knownIssueMatches), agents[] with tabCollision; plan [{type,params}] -> planRisk: steps that will draw a friction warning\n'
+      + '  crv_run {stores, type, params?, expect?, witness?, allowExtra?, samples?, verbose?} - snapshot, dispatch {type,params} (not idb.snapshot), verify (above) in one call; action failure fails the call\n'
+      + '  crv_preflight {stores?, selector?, plan?, checkFresh?} - pre-CRV check: origin/staleness, DB drift, stores/selector exist, console errors (+ knownIssueMatches), agents[] with tabCollision; plan [{type,params}] -> planRisk: steps that will draw a friction warning\n'
       + '  crv_seed {store, rows, manifest?} - put_many + records stored keys in a manifest (default: dotfile in CWD) for crv_cleanup\n'
       + '  crv_cleanup {manifest?} - delete_many every id crv_seed recorded; clears the manifest\n'
-      + '  diff {idA, idB} - persisted diff of two snapshots\n'
-      + '  diff_golden {name, idB} - diff a named golden snapshot (any session) against idB\n'
+      + '  diff {idA, idB, toExpect?} - persisted diff of two snapshots\n'
+      + '  diff_golden {name, idB, toExpect?} - diff a named golden snapshot (any session) against idB\n'
       + '  restore {snapshotId?, golden?} - PUT a snapshot\'s rows back (never deletes)\n'
       + '  put {store, row, dryRun?} - write one row by the store\'s keyPath, returns the stored row; dryRun validates without writing -> {valid, problems}\n'
       + '  put_many {store, rows, dryRun?} - batch write in ONE transaction; a failed row (e.g. unique-index conflict) lands in `failed`; dryRun validates every row\n'
@@ -335,12 +348,12 @@ const TOOLS = [
       + '  delete_many {store, keys} - one transaction; returns deletedKeys/failedKeys\n'
       + '  clear {store} - delete every row in a store\n'
       + '  wait {store, countGte?, timeoutMs?} - poll the row count until >= countGte or timeout (default 10000)\n'
-      + '(No watch action: use wait for a bounded check.)',
+      + '(Use wait for bounded checks.)',
     actions: {
-      seed_template: (p) => sendCmd('idb.seedTemplate', { store: requireField(p, 'store') }, p?.agent),
-      list: (p) => sendCmd('idb.list', { stores: p?.stores, nonEmpty: p?.nonEmpty || undefined }, p?.agent, readOpts(p)),
-      dump: (p) => sendCmd('idb.dump', { store: requireField(p, 'store'), where: p?.where, fields: p?.fields, limit: numOrUndef(p?.limit), countOnly: p?.countOnly || undefined }, p?.agent, readOpts(p)),
-      get: (p) => sendCmd('idb.get', { store: requireField(p, 'store'), key: requireField(p, 'key'), fields: p?.fields }, p?.agent, readOpts(p)),
+      seed_template: (p) => sendCmd('idb.seedTemplate', { store: requireField(p, 'store') }, p, readOpts(p)),
+      list: (p) => sendCmd('idb.list', { stores: p?.stores, nonEmpty: p?.nonEmpty || undefined }, p, readOpts(p)),
+      dump: (p) => sendCmd('idb.dump', { store: requireField(p, 'store'), where: p?.where, fields: p?.fields, limit: numOrUndef(p?.limit), countOnly: p?.countOnly || undefined }, p, readOpts(p)),
+      get: (p) => sendCmd('idb.get', { store: requireField(p, 'store'), key: requireField(p, 'key'), fields: p?.fields }, p, readOpts(p)),
       snapshot: (p) => (p?.since !== undefined
         ? snapshotSince({ baselineId: p.since, stores: p?.stores, golden: p?.golden, agent: p?.agent })
         : request('POST', '/state/snapshot', { agent: p?.agent, stores: p?.stores, golden: p?.golden, where: p?.where })),
@@ -350,13 +363,24 @@ const TOOLS = [
       }),
       crv_run: (p) => request('POST', '/crv/run', {
         agent: p?.agent, stores: requireField(p, 'stores'), type: requireField(p, 'type'), params: p?.params ?? {},
-        expect: p?.expect, allowExtra: p?.allowExtra || undefined, verbose: p?.verbose || undefined, samples: numOrUndef(p?.samples),
-        ackRisk: p?.ackRisk === true || undefined,
+        expect: p?.expect, witness: typeof p?.witness === 'string' ? JSON.parse(p.witness) : p?.witness,
+        allowExtra: p?.allowExtra || undefined, verbose: p?.verbose || undefined, samples: numOrUndef(p?.samples),
+        ackRisk: p?.ackRisk === true || undefined, tryRecovery: p?.tryRecovery === true || undefined, autoRemediate: p?.autoRemediate === true || undefined,
       }),
-      crv_preflight: (p) => request('POST', '/crv/preflight', { agent: p?.agent, stores: p?.stores, selector: p?.selector, plan: typeof p?.plan === 'string' ? JSON.parse(p.plan) : p?.plan }),
+      crv_preflight: async (p) => {
+        const report = await request('POST', '/crv/preflight', { agent: p?.agent, stores: p?.stores, selector: p?.selector, plan: typeof p?.plan === 'string' ? JSON.parse(p.plan) : p?.plan });
+        if (p?.checkFresh && report.connected && !report.agentStale) {
+          report.freshness = await checkFreshFiles({ agent: p?.agent });
+          if (report.freshness.staleCount > 0) {
+            report.warnings = [...(report.warnings ?? []), `${report.freshness.staleCount} modified asset(s) are stale in the tab: ${report.freshness.stale.join(', ')}`];
+            report.ok = false;
+          }
+        }
+        return report;
+      },
       crv_seed: async (p) => {
         const store = requireField(p, 'store');
-        const result = await sendCmd('idb.putMany', { store, rows: requireField(p, 'rows') }, p?.agent);
+        const result = await sendCmd('idb.putMany', { store, rows: requireField(p, 'rows') }, p);
         const file = manifestPath(p?.manifest);
         const manifest = readManifest(file);
         const ids = (result.rows || []).map((row) => (Array.isArray(result.keyPath) ? result.keyPath.map((k) => row?.[k]) : row?.[result.keyPath]));
@@ -373,22 +397,22 @@ const TOOLS = [
         const cleaned = [];
         for (const entry of manifest.entries) {
           if (!entry.ids.length) continue;
-          const result = await sendCmd('idb.deleteMany', { store: entry.store, keys: entry.ids }, p?.agent);
+          const result = await sendCmd('idb.deleteMany', { store: entry.store, keys: entry.ids }, p);
           cleaned.push({ store: entry.store, ...result });
         }
         try { fs.unlinkSync(file); } catch { /* already gone, or never written */ }
         return { cleaned, manifest: file };
       },
-      diff: (p) => request('POST', '/state/diff', { idA: Number(requireField(p, 'idA')), idB: Number(requireField(p, 'idB')) }),
-      diff_golden: (p) => request('POST', '/state/diff', { golden: requireField(p, 'name'), idB: Number(requireField(p, 'idB')) }),
+      diff: (p) => request('POST', '/state/diff', { idA: Number(requireField(p, 'idA')), idB: Number(requireField(p, 'idB')), ...(p?.toExpect ? { toExpect: true } : {}) }),
+      diff_golden: (p) => request('POST', '/state/diff', { golden: requireField(p, 'name'), idB: Number(requireField(p, 'idB')), ...(p?.toExpect ? { toExpect: true } : {}) }),
       restore: (p) => request('POST', '/state/restore', { agent: p?.agent, snapshotId: p?.snapshotId !== undefined ? Number(p.snapshotId) : undefined, golden: p?.golden }),
-      put: (p) => sendCmd('idb.put', { store: requireField(p, 'store'), row: requireField(p, 'row'), dryRun: !!p?.dryRun }, p?.agent),
-      put_many: (p) => sendCmd('idb.putMany', { store: requireField(p, 'store'), rows: requireField(p, 'rows'), dryRun: !!p?.dryRun }, p?.agent),
-      patch: (p) => sendCmd('idb.patch', { store: requireField(p, 'store'), key: requireField(p, 'key'), patch: requireField(p, 'patch') }, p?.agent),
-      delete: (p) => sendCmd('idb.delete', { store: requireField(p, 'store'), key: requireField(p, 'key') }, p?.agent),
-      delete_many: (p) => sendCmd('idb.deleteMany', { store: requireField(p, 'store'), keys: requireField(p, 'keys') }, p?.agent),
-      clear: (p) => sendCmd('idb.clear', { store: requireField(p, 'store') }, p?.agent),
-      wait: (p) => sendCmd('idb.wait', { store: requireField(p, 'store'), countGte: numOrUndef(p?.countGte), timeoutMs: numOrUndef(p?.timeoutMs) }, p?.agent),
+      put: (p) => sendCmd('idb.put', { store: requireField(p, 'store'), row: requireField(p, 'row'), dryRun: !!p?.dryRun }, p),
+      put_many: (p) => sendCmd('idb.putMany', { store: requireField(p, 'store'), rows: requireField(p, 'rows'), dryRun: !!p?.dryRun }, p),
+      patch: (p) => sendCmd('idb.patch', { store: requireField(p, 'store'), key: requireField(p, 'key'), patch: requireField(p, 'patch') }, p),
+      delete: (p) => sendCmd('idb.delete', { store: requireField(p, 'store'), key: requireField(p, 'key') }, p),
+      delete_many: (p) => sendCmd('idb.deleteMany', { store: requireField(p, 'store'), keys: requireField(p, 'keys') }, p),
+      clear: (p) => sendCmd('idb.clear', { store: requireField(p, 'store') }, p),
+      wait: (p) => sendCmd('idb.wait', { store: requireField(p, 'store'), countGte: numOrUndef(p?.countGte), timeoutMs: numOrUndef(p?.timeoutMs) }, p),
     },
   },
   {
@@ -402,11 +426,11 @@ const TOOLS = [
       + '  capture {filter?, off?} - ADDS filter to the armed response-BODY capture set (fetch/XHR) for requests whose URL contains it - call again with a different filter to watch a second endpoint too; log/wait/history entries then gain a bodyPreview. off:true clears every armed filter (off by default)\n'
       + 'log/wait/clear/capture take optional `agent` (multi-tab target name); history does not (it queries by sessionId, not by live agent connection).',
     actions: {
-      log: (p) => sendCmd('net.log', { limit: numOrUndef(p?.limit), urlContains: p?.urlContains, fields: p?.fields, failed: p?.failed || undefined }, p?.agent, readOpts(p)),
-      wait: (p) => sendCmd('net.wait', { urlPattern: requireField(p, 'urlPattern'), timeoutMs: numOrUndef(p?.timeoutMs), graceMs: numOrUndef(p?.graceMs) }, p?.agent),
+      log: (p) => sendCmd('net.log', { limit: numOrUndef(p?.limit), urlContains: p?.urlContains, fields: p?.fields, failed: p?.failed || undefined }, p, readOpts(p)),
+      wait: (p) => sendCmd('net.wait', { urlPattern: requireField(p, 'urlPattern'), timeoutMs: numOrUndef(p?.timeoutMs), graceMs: numOrUndef(p?.graceMs) }, p),
       history: (p) => netHistory({ sessionId: p?.sessionId, filter: p?.filter, minDuration: p?.minDuration, sort: p?.sort, limit: p?.limit }),
-      clear: (p) => sendCmd('net.clear', {}, p?.agent),
-      capture: (p) => sendCmd('net.setBodyCapture', p?.off ? { off: true } : { filter: p?.filter }, p?.agent),
+      clear: (p) => sendCmd('net.clear', {}, p),
+      capture: (p) => sendCmd('net.setBodyCapture', p?.off ? { off: true } : { filter: p?.filter }, p),
     },
   },
   {
@@ -419,10 +443,10 @@ const TOOLS = [
       + '  clear {}\n'
       + 'log/wait/clear take optional `agent` (multi-tab target name); history does not (it queries by sessionId, not by live agent connection).',
     actions: {
-      log: (p) => sendCmd('console.log', { limit: numOrUndef(p?.limit), level: p?.level, contains: p?.contains, fields: p?.fields }, p?.agent, readOpts(p)),
-      wait: (p) => sendCmd('console.wait', { substr: requireField(p, 'substr'), timeoutMs: numOrUndef(p?.timeoutMs), graceMs: numOrUndef(p?.graceMs) }, p?.agent),
+      log: (p) => sendCmd('console.log', { limit: numOrUndef(p?.limit), level: p?.level, contains: p?.contains, fields: p?.fields }, p, readOpts(p)),
+      wait: (p) => sendCmd('console.wait', { substr: requireField(p, 'substr'), timeoutMs: numOrUndef(p?.timeoutMs), graceMs: numOrUndef(p?.graceMs) }, p),
       history: (p) => consoleHistory({ sessionId: p?.sessionId, contains: p?.contains, level: p?.level, limit: p?.limit }),
-      clear: (p) => sendCmd('console.clear', {}, p?.agent),
+      clear: (p) => sendCmd('console.clear', {}, p),
     },
   },
   {
@@ -432,7 +456,7 @@ const TOOLS = [
       + '  has_rule {selector, sheet?, +shape} - does any loaded stylesheet have a rule whose selectorText contains selector (plain substring)? sheet optionally scopes to stylesheets whose href contains it. Recurses into @media/@supports nesting. Replaces hand-walking document.styleSheets via eval to check whether a CSS edit landed after a cache-bust reload.\n'
       + 'Takes optional `agent` (multi-tab target name).',
     actions: {
-      has_rule: (p) => sendCmd('css.hasRule', { selector: requireField(p, 'selector'), sheet: p?.sheet }, p?.agent, readOpts(p)),
+      has_rule: (p) => sendCmd('css.hasRule', { selector: requireField(p, 'selector'), sheet: p?.sheet }, p, readOpts(p)),
     },
   },
   {
@@ -443,13 +467,11 @@ const TOOLS = [
       + '  fresh {localPath, urlPath?} - fetches localPath THROUGH THE PAGE (its real cache/SW stack) and compares its hash to the file on disk: "is the tab running what is on disk"',
     actions: {
       reload: async (p) => {
-        const result = await sendCmd(p?.hard ? 'page.hardReload' : 'page.reload', {}, p?.agent);
+        const result = await sendCmd(p?.hard ? 'page.hardReload' : 'page.reload', {}, p);
         if (p?.waitReconnect) {
-          // Same reasoning as cli.mjs: a hard reload additionally clears
-          // Cache Storage before navigating, which can take noticeably
-          // longer than a plain reload's default 15000ms wait - previously
-          // a false-negative reconnected:false even on a healthy reconnect.
-          const defaultTimeout = p?.hard ? 30000 : 15000;
+          // Matches cli.mjs: a hard reload additionally clears Cache Storage
+          // and unregisters Service Workers before navigating.
+          const defaultTimeout = p?.hard ? 60000 : 45000;
           result.reconnect = await waitForReconnect({ agent: p?.agent, timeoutMs: numOrUndef(p?.timeoutMs) ?? defaultTimeout });
         }
         return result;
@@ -464,7 +486,7 @@ const TOOLS = [
       + '  record {name, sessionId, all?} - save that session\'s replayable actions (dom.click/fill/wait, idb.put/delete/deleteMany/clear/wait, page.reload, eval) as a macro\n'
       + '  list {risk?, health?} - id, name, step count, source session per macro; risk: steps that would warn now; health: pass rate and last run\n'
       + '  show {id} - full detail incl. every step\n'
-      + '  run {id, continueOnError?, fromStep?, confirm?, full?} - replay against the ACTIVE session (409 if its goal looks unrelated to the macro\'s source session unless confirm:true); full:true returns every step\'s complete result instead of the compact summary\n'
+      + '  run {id, continueOnError?, fromStep?, confirm?, full?, bisect?} - replay against the ACTIVE session (409 if its goal looks unrelated to the macro\'s source session unless confirm:true); full:true returns every step\'s complete result instead of the compact summary\n'
       + '  update {id, steps} - replace the whole step array (fix/reorder/remove a step without deleting and re-recording)\n'
       + '  delete {id}\n'
       + '  export_verity {id, outPath?} - skeleton Verity scenario JSON from dom.click/dom.wait steps (selectors left as TODO)',
@@ -473,7 +495,7 @@ const TOOLS = [
       list: (p) => request('GET', `/macros${p?.risk || p?.health ? `?${[p?.risk ? 'risk=1' : '', p?.health ? 'health=1' : ''].filter(Boolean).join('&')}` : ''}`),
       show: (p) => request('GET', `/macros/${requireField(p, 'id')}`),
       run: (p) => request('POST', `/macros/${requireField(p, 'id')}/run`, {
-        continueOnError: !!p.continueOnError, confirm: !!p.confirm, full: !!p.full, fromStep: p.fromStep !== undefined ? Number(p.fromStep) : undefined,
+        agent: p?.agent, continueOnError: !!p.continueOnError, confirm: !!p.confirm, full: !!p.full, bisect: !!p.bisect || undefined, fromStep: p.fromStep !== undefined ? Number(p.fromStep) : undefined,
       }),
       update: (p) => request('PUT', `/macros/${requireField(p, 'id')}/steps`, { steps: requireField(p, 'steps') }),
       delete: (p) => request('DELETE', `/macros/${requireField(p, 'id')}`),
@@ -520,6 +542,7 @@ const TOOLS = [
       verify: (p) => request('POST', '/repair/verify', {
         agent: p?.agent, stores: requireField(p, 'stores'), type: requireField(p, 'type'), params: p?.params ?? {}, expect: p?.expect,
         patchActionId: p?.patchActionId, allowExtra: p?.allowExtra || undefined, verbose: p?.verbose || undefined, samples: numOrUndef(p?.samples),
+        ackRisk: p?.ackRisk === true || undefined, tryRecovery: p?.tryRecovery === true || undefined,
       }),
       causal_diff: (p) => request('GET', `/repair/causal-diff?a=${encodeURIComponent(requireField(p, 'sessionA'))}&b=${encodeURIComponent(requireField(p, 'sessionB'))}`),
     },
@@ -548,7 +571,7 @@ const EVAL_TOOL = {
   call: (args) => {
     const expr = args?.filePath ? fs.readFileSync(args.filePath, 'utf8') : args?.expr;
     if (!expr) throw new Error('exactly one of "expr" or "filePath" is required');
-    return sendCmd('eval', { expr, timeoutMs: numOrUndef(args?.timeoutMs) }, args?.agent);
+    return sendCmd('eval', { expr, timeoutMs: numOrUndef(args?.timeoutMs) }, args);
   },
 };
 
@@ -561,12 +584,25 @@ function readOpts(p) {
   return Object.keys(opts).length ? opts : undefined;
 }
 
-function sendCmd(type, params, agent, opts) {
+function sendCmd(type, params, agentOrCtx, opts) {
   // `ackRisk:true` in an action's params acknowledges an ESCALATED selector-risk warning on a
   // relay running with WEBSCOUT_RISKY_BLOCK=1; it is a relay-level flag, never forwarded to the page.
   // `tryRecovery:true` likewise: after a click/fill/wait fails, run once on the alternative selector that has repeatedly worked.
-  const { ackRisk, tryRecovery, ...pageParams } = params ?? {};
-  return request('POST', '/command', { type, params: params === undefined ? undefined : pageParams, agent, opts, ...(ackRisk === true ? { ackRisk: true } : {}), ...(tryRecovery === true ? { tryRecovery: true } : {}) });
+  // `autoRemediate:true` dispatches a matching known-issue retry automatically.
+  const ctx = agentOrCtx && typeof agentOrCtx === 'object' ? agentOrCtx : { agent: agentOrCtx };
+  const { ackRisk: pAck, tryRecovery: pRec, autoRemediate: pRem, ...pageParams } = params ?? {};
+  const ackRisk = ctx.ackRisk === true || pAck === true;
+  const tryRecovery = ctx.tryRecovery === true || pRec === true;
+  const autoRemediate = ctx.autoRemediate === true || pRem === true;
+  return request('POST', '/command', {
+    type,
+    params: params === undefined ? undefined : pageParams,
+    agent: ctx.agent,
+    opts,
+    ...(ackRisk ? { ackRisk: true } : {}),
+    ...(tryRecovery ? { tryRecovery: true } : {}),
+    ...(autoRemediate ? { autoRemediate: true } : {}),
+  });
 }
 
 function toolInputSchema(tool) {
@@ -608,7 +644,8 @@ function describeAction(p) {
   const found = all.find((t) => t.name === tool || t.name === `webscout_${tool}`);
   if (!found) throw new Error(`unknown tool "${tool}" - one of: ${all.map((t) => t.name).join(', ')}`);
   if (!action) return { tool: found.name, description: found.description };
-  const line = found.description.split('\n').find((l) => new RegExp(`^ {2}${action} \\{`).test(l));
+  const escapedAction = action.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const line = found.description.split('\n').find((l) => new RegExp(`^ {2}${escapedAction} \\{`).test(l));
   const key = found.name === EVAL_TOOL.name ? found.name : `${found.name}.${action}`;
   const rows = CLI_SPEC.filter((r) => r.mcp === key);
   if (!line && !rows.length) throw new Error(`unknown action "${action}" on ${found.name}`);
@@ -651,6 +688,17 @@ function notifyUpdated(uri) {
   pendingNotify.set(uri, setTimeout(() => { pendingNotify.delete(uri); if (subscribed.has(uri)) sendMessage({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri } }); }, 150));
 }
 
+const MAX_SSE_BUFFER = 256 * 1024;
+
+function abortableSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    const onAbort = () => { clearTimeout(t); resolve(); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function followRelayEvents() {
   if (eventStream) return;
   const controller = new AbortController();
@@ -658,10 +706,17 @@ async function followRelayEvents() {
   while (!controller.signal.aborted) {
     try {
       const res = await fetch(`${BASE}/events`, { signal: controller.signal });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
       const decoder = new TextDecoder();
       let buffer = '';
       for await (const chunk of res.body) {
+        if (controller.signal.aborted) break;
         buffer += decoder.decode(chunk, { stream: true });
+        if (buffer.length > MAX_SSE_BUFFER) {
+          buffer = buffer.slice(-MAX_SSE_BUFFER);
+          const cut = buffer.indexOf('\n\n');
+          buffer = cut >= 0 ? buffer.slice(cut + 2) : '';
+        }
         let end;
         while ((end = buffer.indexOf('\n\n')) >= 0) {
           const block = buffer.slice(0, end);
@@ -674,7 +729,7 @@ async function followRelayEvents() {
         }
       }
     } catch { /* relay down or stream dropped - retry below */ }
-    if (!controller.signal.aborted) await new Promise((r) => setTimeout(r, 2000));
+    if (!controller.signal.aborted) await abortableSleep(2000, controller.signal);
   }
 }
 
@@ -685,7 +740,16 @@ function subscribeResource(uri) {
 
 function unsubscribeResource(uri) {
   subscribed.delete(uri);
+  const t = pendingNotify.get(uri);
+  if (t) { clearTimeout(t); pendingNotify.delete(uri); }
   if (!subscribed.size && eventStream) { eventStream.abort(); eventStream = null; }
+}
+
+function shutdownSubscriptions() {
+  subscribed.clear();
+  for (const t of pendingNotify.values()) clearTimeout(t);
+  pendingNotify.clear();
+  if (eventStream) { eventStream.abort(); eventStream = null; }
 }
 
 async function callTool(name, args) {
@@ -693,7 +757,7 @@ async function callTool(name, args) {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool) throw new Error(`unknown tool '${name}'`);
   const action = args?.action;
-  const handler = action && tool.actions[action];
+  const handler = typeof action === 'string' && Object.hasOwn(tool.actions, action) ? tool.actions[action] : null;
   if (!handler) throw new Error(`unknown action '${action}' for ${name} - valid actions: ${Object.keys(tool.actions).join(', ')}`);
   return handler(args?.params ?? {});
 }
@@ -739,6 +803,7 @@ async function handleToolsCall(msg) {
     // dropping both silently, so the same failure gave an MCP agent strictly less information
     // than a CLI agent got for the identical failure.
     if (err.postTimeoutVerification) extraText.push(`[web-scout] Post-timeout verification (best-effort): ${JSON.stringify(err.postTimeoutVerification)}`);
+    if (err.remediationAttempt) extraText.push(`[web-scout] Auto-remediation attempt: ${JSON.stringify(err.remediationAttempt)}`);
     if (err.knownIssue) extraText.push(`[web-scout] Known issue: ${err.knownIssue.id}${err.knownIssue.description ? ` - ${err.knownIssue.description}` : ''}${err.knownIssue.remediation ? ` (remediation: ${err.knownIssue.remediation})` : ''}`);
     if (err.selectorFriction) extraText.push(`[web-scout] ${describeFailureContext(err.selectorFriction)}`);
     for (const line of err.emergentFriction ?? []) extraText.push(`[web-scout] Emergent friction: ${line}`);
@@ -774,6 +839,7 @@ async function handleMessage(msg) {
 }
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('close', shutdownSubscriptions);
 rl.on('line', (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
@@ -781,12 +847,16 @@ rl.on('line', (line) => {
   try {
     msg = JSON.parse(trimmed);
   } catch {
-    sendError(undefined, -32700, 'parse error');
+    sendError(null, -32700, 'parse error');
+    return;
+  }
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    sendError(null, -32600, 'invalid request');
     return;
   }
   handleMessage(msg).catch((err) => {
     logErr('unhandled error handling', msg.method, err.message);
-    sendError(msg.id, -32603, `internal error: ${err.message}`);
+    sendError(msg.id ?? null, -32603, `internal error: ${err.message}`);
   });
 });
 

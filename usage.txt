@@ -468,7 +468,7 @@ Usage: node tools/web-scout/cli.mjs <command> [args...]
                                    bucket, --verbose every changed store. The full diff stays
                                    saved (see "diffId" in the reply).
   crv run --stores a,b,c --type dom.click --params '{"selector":"#save"}' [--expect "notes:+1"]
-          [--expect-file <path>] [--allow-extra] [--samples N] [--verbose]
+          [--expect-file <path>] [--witness '<json>'] [--allow-extra] [--samples N] [--verbose]
                                    baseline -> action -> verify in ONE call: snapshot --stores,
                                    dispatch --type/--params (any real action - dom.click,
                                    idb.put, eval, ... - not idb.snapshot itself), re-snapshot,
@@ -477,10 +477,11 @@ Usage: node tools/web-scout/cli.mjs <command> [args...]
                                    (three full-body replies to read) becomes one, few-line reply.
                                    --params is a JSON object, same shape /command takes for --type.
                                    --expect/--expect-file/--allow-extra/--samples/--verbose are
-                                   exactly "idb verify"'s own (see above). If the ACTION itself
+                                   exactly "idb verify"'s own (see above). --witness adds
+                                   action-scoped DOM/net/console checks. If the ACTION itself
                                    fails the whole call fails - no baseline was consumed by a
                                    verify that then couldn't mean anything.
-  crv preflight [--stores a,b,c] [<selector>] [--plan '<json>'] [--agent <name>]
+  crv preflight [--stores a,b,c] [<selector>] [--plan '<json>'] [--check-fresh] [--agent <name>]
                                    one read-only call replacing the four hand-run before a CRV
                                    pass (status + db version-check + dom query + idb list): agent
                                    connectivity/origin/staleness, DB version drift, whether --stores
@@ -530,9 +531,12 @@ Usage: node tools/web-scout/cli.mjs <command> [args...]
                                    the tab-collision incident this command exists to avoid. Headed by
                                    default (--headless for no visible window); the tab is NOT closed
                                    by this command or by "session end" - close it yourself when done.
-  idb diff <idA> <idB>            compute + PERSIST the diff between two persisted snapshots -
-  idb diff-golden <name> <idB>    NEVER dispatches to a live tab (--agent is not a param here;
+  idb diff <idA> <idB> [--to-expect]
+                                   compute + PERSIST the diff between two persisted snapshots -
+  idb diff-golden <name> <idB> [--to-expect]
+                                   NEVER dispatches to a live tab (--agent is not a param here;
                                    a diff only ever compares two ALREADY-SAVED snapshots server-side).
+                                   --to-expect also prints ready-to-paste --expect / assert checks.
                                    Both cache-aware: if <idB>'s own CONTENT (not id - a fresh
                                    snapshot always gets a new id even when nothing changed) matches
                                    a diff already computed for this golden/pair, the full diff body
@@ -798,7 +802,7 @@ Usage: node tools/web-scout/cli.mjs <command> [args...]
                                    the pre-action header uses) and the worst one; --health adds how its replays
                                    went (runs, pass rate, the last run and the first step that failed in it)
   macro show <id>                 full macro detail, including every step
-  macro run <id> [--continue-on-error] [--from-step N] [--confirm] [--full]
+  macro run <id> [--continue-on-error] [--from-step N] [--confirm] [--full] [--bisect] [--agent <name>]
                                    replay a macro's steps against the CURRENTLY active session -
                                    start one first. Stops at the first failing step unless
                                    --continue-on-error. --from-step (0-based) skips earlier steps,
@@ -1010,7 +1014,7 @@ Usage: node tools/web-scout/cli.mjs <command> [args...]
   known-issues renew <id> --review-by YYYY-MM-DD [--confirm]
   known-issues retire <id> [--confirm]
                                    write known-issues.json, so a dry run unless --confirm
-  known-issues promote <candidateId> --remediation "..." [--description "..."] [--signature "..."] [--review-by YYYY-MM-DD] [--confirm]
+  known-issues promote <candidateId> --remediation "..." [--description "..."] [--signature "..."] [--review-by YYYY-MM-DD] [--with-retry] [--confirm]
                                    turns an analytics knownIssueCandidates draft into a real
                                    known-issues.json entry. Needs the remediation (a draft cannot
                                    know the fix); without --confirm it only prints the entry.

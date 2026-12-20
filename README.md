@@ -984,7 +984,7 @@ Every command, its flags and the MCP action that mirrors it. `usage.txt` (or `he
 | `search` | - | `webscout_meta.search` |
 | `friction resolve` | `--note <v>` | `webscout_meta.friction` |
 | `friction unresolve` | - | `webscout_meta.friction` |
-| `friction explain` | - | `webscout_meta.friction` |
+| `friction explain` | `--agent <v>` | `webscout_meta.friction` |
 | `friction list` | - | `webscout_meta.friction` |
 | `friction config` | - | `webscout_meta.friction` |
 | `friction session` | - | `webscout_meta.friction` |
@@ -1006,7 +1006,7 @@ Every command, its flags and the MCP action that mirrors it. `usage.txt` (or `he
 | `known-issues retire` | `--confirm` | `webscout_meta.friction` |
 | `known-issues export` | `--out <v>` | `webscout_meta.friction` |
 | `known-issues import` | `--confirm` | `webscout_meta.friction` |
-| `known-issues promote` | `--confirm` `--remediation <v>` `--description <v>` `--signature <v>` `--review-by <v>` | `webscout_meta.friction` |
+| `known-issues promote` | `--confirm` `--with-retry` `--remediation <v>` `--description <v>` `--signature <v>` `--review-by <v>` | `webscout_meta.friction` |
 | `token-report` | `--session <v>` | `webscout_meta.token_report` |
 | `ask` | `--session <v>` `--agent <v>` | `webscout_session.ask` |
 | `db version-check` | `--agent <v>` | `webscout_meta.db_version_check` |
@@ -1056,15 +1056,15 @@ Every command, its flags and the MCP action that mirrors it. `usage.txt` (or `he
 | `idb get` | `--table` `--if-changed` `--delta` `--peek` `--no-guard` `--fields <v>` `--agent <v>` | `webscout_idb.get` |
 | `idb snapshot` | `--stores <v>` `--where <v>` `--golden <v>` `--since <v>` `--agent <v>` | `webscout_idb.snapshot` |
 | `idb verify` | `--allow-extra` `--verbose` `--stores <v>` `--expect <v>` `--expect-file <v>` `--samples <v>` `--agent <v>` | `webscout_idb.verify` |
-| `crv run` | `--allow-extra` `--verbose` `--stores <v>` `--type <v>` `--params <v>` `--expect <v>` `--expect-file <v>` `--samples <v>` `--agent <v>` | `webscout_idb.crv_run` |
-| `crv preflight` | `--stores <v>` `--agent <v>` `--plan <v>` | `webscout_idb.crv_preflight` |
+| `crv run` | `--allow-extra` `--verbose` `--stores <v>` `--type <v>` `--params <v>` `--expect <v>` `--expect-file <v>` `--witness <v>` `--samples <v>` `--agent <v>` | `webscout_idb.crv_run` |
+| `crv preflight` | `--check-fresh` `--stores <v>` `--agent <v>` `--plan <v>` | `webscout_idb.crv_preflight` |
 | `crv seed` | `--manifest <v>` `--agent <v>` | `webscout_idb.crv_seed` |
 | `crv cleanup` | `--manifest <v>` `--agent <v>` | `webscout_idb.crv_cleanup` |
 | `crv serve` | `--port <v>` | - |
 | `crv stop` | `--port <v>` | - |
 | `crv launch` | `--headless` `--headed` `--agent <v>` | - |
-| `idb diff` | - | `webscout_idb.diff` |
-| `idb diff-golden` | - | `webscout_idb.diff_golden` |
+| `idb diff` | `--to-expect` | `webscout_idb.diff` |
+| `idb diff-golden` | `--to-expect` | `webscout_idb.diff_golden` |
 | `idb restore` | `--golden <v>` `--agent <v>` | `webscout_idb.restore` |
 | `idb put` | `--dry-run` `--agent <v>` `--file <v>` | `webscout_idb.put` |
 | `idb put-many` | `--dry-run` `--agent <v>` `--file <v>` | `webscout_idb.put_many` |
@@ -1093,7 +1093,7 @@ Every command, its flags and the MCP action that mirrors it. `usage.txt` (or `he
 | `macro record` | `--all` | `webscout_macro.record` |
 | `macro list` | `--risk` `--health` | `webscout_macro.list` |
 | `macro show` | - | `webscout_macro.show` |
-| `macro run` | `--continue-on-error` `--confirm` `--full` `--from-step <v>` | `webscout_macro.run` |
+| `macro run` | `--continue-on-error` `--confirm` `--full` `--bisect` `--from-step <v>` `--agent <v>` | `webscout_macro.run` |
 | `macro update` | - | `webscout_macro.update` |
 | `macro delete` | - | `webscout_macro.delete` |
 | `macro export-verity` | `--out <v>` | `webscout_macro.export_verity` |

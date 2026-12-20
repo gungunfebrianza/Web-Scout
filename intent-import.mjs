@@ -161,23 +161,49 @@ export function parseTranscript(text, { format = 'auto' } = {}) {
 // machine's clock - so the tolerance is only for timestamp jitter. A wide one would let a call
 // claim the neighbouring actions of an agent that fires calls in quick succession.
 export function matchCallsToActions(calls, actions, { skewMs = 250, openWindowMs = 90_000 } = {}) {
-  const usable = calls.filter((c) => c.why);
+  // Two-pointer sweep over time-ordered calls and actions: O((A + C) log(A + C)) instead of O(A * C).
+  const usable = calls
+    .filter((c) => c.why && Number.isFinite(c.at))
+    .map((c) => ({ ...c, _end: c.endAt ?? c.at + openWindowMs }))
+    .sort((a, b) => a.at - b.at);
+  const sortedActions = [...actions]
+    .map((a) => ({ a, t: Date.parse(a.started_at) }))
+    .sort((x, y) => {
+      if (Number.isFinite(x.t) && Number.isFinite(y.t) && x.t !== y.t) return x.t - y.t;
+      return x.a.id - y.a.id;
+    });
   const items = [];
   let unmatched = 0;
-  for (const a of [...actions].sort((x, y) => x.id - y.id)) {
-    const t = Date.parse(a.started_at);
+  let nextIdx = 0;
+  const active = []; // calls whose start <= t + skewMs and _end + skewMs >= t
+
+  for (const { a, t } of sortedActions) {
     if (!Number.isFinite(t)) { unmatched += 1; continue; }
-    const windowEnd = (c) => c.endAt ?? c.at + openWindowMs;
-    const candidates = usable.filter((c) => t >= c.at - skewMs && t <= windowEnd(c) + skewMs);
-    if (!candidates.length) { unmatched += 1; continue; }
+    while (nextIdx < usable.length && usable[nextIdx].at - skewMs <= t) {
+      active.push(usable[nextIdx]);
+      nextIdx += 1;
+    }
+    // Prune expired calls in place.
+    let write = 0;
+    for (let i = 0; i < active.length; i += 1) {
+      if (active[i]._end + skewMs >= t) active[write++] = active[i];
+    }
+    active.length = write;
+    if (!active.length) { unmatched += 1; continue; }
     const typeSig = norm(a.type);
     const familySig = norm(String(a.type).split('.')[0]);
-    // Parallel calls overlap in time; the command text says which one this action came from, and
-    // a call whose window really contains the action beats one that only reaches it by tolerance.
-    const score = (c) => (c.sig.includes(typeSig) ? 2 : (c.sig.includes(familySig) ? 1 : 0)) * 10 + (t >= c.at && t <= windowEnd(c) ? 5 : 0);
-    const best = candidates.sort((x, y) => score(y) - score(x) || y.at - x.at)[0];
+    let best = active[0];
+    let bestScore = -1;
+    for (const c of active) {
+      const s = (c.sig.includes(typeSig) ? 2 : (c.sig.includes(familySig) ? 1 : 0)) * 10 + (t >= c.at && t <= c._end ? 5 : 0);
+      if (s > bestScore || (s === bestScore && c.at > best.at)) {
+        best = c;
+        bestScore = s;
+      }
+    }
     items.push({ actionId: a.id, text: best.why, source: best.source, callId: best.callId });
   }
+  items.sort((x, y) => x.actionId - y.actionId);
   return { items, unmatched };
 }
 

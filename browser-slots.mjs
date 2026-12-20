@@ -25,14 +25,40 @@ function pidAlive(pid) {
 const readSlot = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const CORRUPT_GRACE_MS = 5000;
+
+function removeStaleFile(file) {
+  // Rename before unlinking so if another process concurrently recreates `file`
+  // with O_EXCL, our cleanup only unlinks the stale inode we moved aside.
+  const stale = `${file}.stale.${process.pid}.${Date.now()}`;
+  try {
+    fs.renameSync(file, stale);
+    fs.rmSync(stale, { force: true });
+  } catch { /* raced with another process */ }
+}
+
+function isStaleOrCorrupt(file) {
+  const s = readSlot(file);
+  if (s) return !pidAlive(s.pid);
+  try {
+    const st = fs.statSync(file);
+    return Date.now() - st.mtimeMs > CORRUPT_GRACE_MS;
+  } catch {
+    return false;
+  }
+}
+
 // Slots in use right now: [{ slot, pid, at, script }]. Dead owners' files are removed on the way.
 export function slotHolders({ dir = slotsDir(), cap = maxBrowsers() } = {}) {
   const out = [];
   for (let n = 0; n < cap; n += 1) {
     const file = path.join(dir, `slot-${n}.json`);
     const s = readSlot(file);
-    if (!s) continue;
-    if (!pidAlive(s.pid)) { try { fs.rmSync(file, { force: true }); } catch { /* raced */ } continue; }
+    if (!s) {
+      if (isStaleOrCorrupt(file)) removeStaleFile(file);
+      continue;
+    }
+    if (!pidAlive(s.pid)) { removeStaleFile(file); continue; }
     out.push({ slot: n, ...s });
   }
   return out;
@@ -40,6 +66,7 @@ export function slotHolders({ dir = slotsDir(), cap = maxBrowsers() } = {}) {
 
 let held = null; // { file, refs }
 let hooked = false;
+let acquireQueue = Promise.resolve();
 function releaseSync() {
   if (!held) return;
   const s = readSlot(held.file);
@@ -50,8 +77,7 @@ function releaseSync() {
 function tryTake(dir, cap) {
   for (let n = 0; n < cap; n += 1) {
     const file = path.join(dir, `slot-${n}.json`);
-    const s = readSlot(file);
-    if (s && !pidAlive(s.pid)) { try { fs.rmSync(file, { force: true }); } catch { /* raced */ } }
+    if (isStaleOrCorrupt(file)) removeStaleFile(file);
     try {
       fs.writeFileSync(file, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), script: path.basename(process.argv[1] ?? '') }), { flag: 'wx' });
       return file;
@@ -61,7 +87,16 @@ function tryTake(dir, cap) {
 }
 
 // Resolves once this process holds a slot. Returns a release() for that acquisition.
-export async function acquireSlot({ dir = slotsDir(), cap = maxBrowsers(), waitMs = Number(process.env.WEBSCOUT_SLOT_WAIT_MS ?? 15 * 60 * 1000), log = (m) => process.stderr.write(`${m}\n`) } = {}) {
+export async function acquireSlot(opts = {}) {
+  // Serialize concurrent in-process callers so two simultaneous launchBrowser() calls
+  // share this process's single slot instead of racing to take two OS slots.
+  const run = async () => acquireSlotInner(opts);
+  const p = acquireQueue.then(run, run);
+  acquireQueue = p.then(() => {}, () => {});
+  return p;
+}
+
+async function acquireSlotInner({ dir = slotsDir(), cap = maxBrowsers(), waitMs = Number(process.env.WEBSCOUT_SLOT_WAIT_MS ?? 15 * 60 * 1000), log = (m) => process.stderr.write(`${m}\n`) } = {}) {
   const noop = () => {};
   if (!cap) return noop;
   if (held) { held.refs += 1; return once(); }

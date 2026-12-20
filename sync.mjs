@@ -38,21 +38,55 @@ export function checkCopy(target, { source = here } = {}) {
 
 // Copies HARNESS_FILES into `target`. A file that would change is first saved under <target>/.webscout-sync-backup/
 // (the copy may not be under git). dryRun reports what would change and writes nothing.
+function writeAtomic(dest, data) {
+  const tmp = `${dest}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, dest);
+}
+
 export function syncCopy(target, { dryRun = false, source = here, now = Date.now() } = {}) {
   const dir = path.resolve(target);
-  if (path.resolve(source) === dir) throw new Error('target is this checkout itself - nothing to sync');
+  const srcDir = path.resolve(source);
+  let realSrc = srcDir;
+  let realDir = dir;
+  try { realSrc = fs.realpathSync(srcDir); } catch { /* ignore */ }
+  try { realDir = fs.realpathSync(dir); } catch { /* ignore */ }
+  if (realSrc === realDir) throw new Error('target is this checkout itself - nothing to sync');
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`${dir} is not a directory`);
   if (!looksLikeCopy(dir)) throw new Error(`${dir} does not look like a web-scout copy (no browser-harness.mjs, test-relay.mjs, relay.mjs or cli.mjs) - point this at the folder that holds them, e.g. <project>/tools/web-scout`);
-  const before = checkCopy(dir, { source });
+  const missingSource = HARNESS_FILES.filter((f) => !fs.existsSync(path.join(srcDir, f)));
+  if (missingSource.length) throw new Error(`source checkout is missing harness file(s): ${missingSource.join(', ')}`);
+  const before = checkCopy(dir, { source: srcDir });
   const changed = before.files.filter((f) => f.state !== 'same').map((f) => f.file);
   if (!dryRun && changed.length) {
-    const backup = path.join(dir, BACKUP_DIR, new Date(now).toISOString().replace(/[:.]/g, '-'));
-    for (const file of changed) {
-      const dest = path.join(dir, file);
-      if (fs.existsSync(dest)) { fs.mkdirSync(backup, { recursive: true }); fs.copyFileSync(dest, path.join(backup, file)); }
-      fs.copyFileSync(path.join(source, file), dest);
+    const stamp = `${new Date(now).toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
+    const backup = path.join(dir, BACKUP_DIR, stamp);
+    const written = [];
+    const backedUp = [];
+    try {
+      for (const file of changed) {
+        const dest = path.join(dir, file);
+        if (fs.existsSync(dest)) {
+          fs.mkdirSync(backup, { recursive: true });
+          fs.copyFileSync(dest, path.join(backup, file));
+          backedUp.push(file);
+        }
+        writeAtomic(dest, fs.readFileSync(path.join(srcDir, file)));
+        written.push(file);
+      }
+    } catch (err) {
+      // Roll back partially written files so target never stays mixed-version.
+      for (const file of written) {
+        const dest = path.join(dir, file);
+        if (backedUp.includes(file)) { try { fs.copyFileSync(path.join(backup, file), dest); } catch { /* best effort */ } }
+        else { try { fs.rmSync(dest, { force: true }); } catch { /* best effort */ } }
+      }
+      throw err;
     }
   }
-  if (!dryRun) fs.writeFileSync(path.join(dir, STAMP_NAME), JSON.stringify({ harness: HARNESS_VERSION, from: source, at: new Date(now).toISOString(), files: HARNESS_FILES }, null, 2));
+  if (!dryRun) {
+    const checksums = Object.fromEntries(HARNESS_FILES.map((f) => [f, sha(path.join(dir, f))]));
+    writeAtomic(path.join(dir, STAMP_NAME), JSON.stringify({ harness: HARNESS_VERSION, from: srcDir, at: new Date(now).toISOString(), files: HARNESS_FILES, checksums }, null, 2));
+  }
   return { target: dir, dryRun, changed, unchanged: HARNESS_FILES.filter((f) => !changed.includes(f)), harness: HARNESS_VERSION };
 }

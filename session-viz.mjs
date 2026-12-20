@@ -379,11 +379,18 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
   if (!snaps.length) return empty;
 
   const indexById = new Map(acts.map((a, i) => [a.id, i]));
+  const actTimes = acts.map((a) => toMs(a.started_at) ?? 0);
   const lowerBoundByTime = (iso) => {
     const t = toMs(iso);
     if (t === null) return acts.length;
-    const i = acts.findIndex((a) => (toMs(a.started_at) ?? 0) >= t);
-    return i === -1 ? acts.length : i;
+    let lo = 0;
+    let hi = acts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (actTimes[mid] < t) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   };
   // Where in the action sequence each snapshot sits: `before` = first index at/after it,
   // `after` = first index past the snapshot's own action.
@@ -410,7 +417,7 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
       nodes.push(node);
       nodeByKey.set(key, node);
     }
-    node.snapshotIds.push(s.id);
+    if (node.snapshotIds.length < 200) node.snapshotIds.push(s.id);
     node.lastSnapshotId = s.id;
     node.lastAt = s.taken_at;
     node.visits += 1;
@@ -457,7 +464,7 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
       edges.set(key, edge);
     }
     edge.count += 1;
-    edge.pairs.push([snaps[i].id, snaps[i + 1].id]);
+    if (edge.pairs.length < 200) edge.pairs.push([snaps[i].id, snaps[i + 1].id]);
     for (const m of mutations) {
       if (edge.mutations.length < 50) edge.mutations.push(m);
       edge.mutationTypes[m.type] = (edge.mutationTypes[m.type] ?? 0) + 1;
@@ -489,7 +496,13 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
     truncatedNodes = nodes.length - shownNodes.length;
   }
 
-  const revisits = path.filter((id, i) => path.indexOf(id) !== i && path[i - 1] !== id).length;
+  let revisits = 0;
+  const seenStates = new Set();
+  for (let i = 0; i < path.length; i += 1) {
+    const id = path[i];
+    if (seenStates.has(id) && path[i - 1] !== id) revisits += 1;
+    seenStates.add(id);
+  }
   const noChangeTransitions = edgeList.filter((e) => e.noChange).reduce((n, e) => n + e.count, 0);
   const insights = [];
   if (noopMutationIds.length) {
@@ -724,23 +737,31 @@ export function buildRecordedRepairEdges(actions = []) {
   return edges;
 }
 
-function inferredEdgeKey(e) { return `${e.from}->${e.to}:${e.kind}`; }
+function semanticInferredKeys(causal) {
+  const byId = new Map(causal.nodes.map((n) => [n.id, n]));
+  const counts = new Map();
+  const keys = [];
+  for (const e of causal.edges) {
+    const f = byId.get(e.from);
+    const t = byId.get(e.to);
+    const base = `${f?.type ?? '?'}|${f?.target ?? ''}->${t?.type ?? '?'}|${t?.target ?? ''}:${e.kind}`;
+    const ord = (counts.get(base) || 0) + 1;
+    counts.set(base, ord);
+    keys.push({ key: `${base}#${ord}`, edge: e });
+  }
+  return keys;
+}
 
-// Two sessions' own causality trees, diffed by edge identity (from/to/kind) - added/removed/kept.
-// A self-repair loop's confirm-fix step reads this to see whether the patch actually removed the
-// failing causal chain, not just "the session ended without an error" - e.g. session A is the
-// witnessing run that hit a flagged/failing action, session B is the post-patch confirm run;
-// `removed` shows exactly which inferred chain no longer forms. `recorded` is reported separately
-// per session (see buildRecordedRepairEdges above) - never diffed against `inferred`, since a
-// recorded edge in B proves nothing about whether an inferred chain from A actually went away.
 export function diffCausality(actionsA = [], actionsB = []) {
   const causalA = buildCausality(buildEpisodes(actionsA));
   const causalB = buildCausality(buildEpisodes(actionsB));
-  const byKeyA = new Map(causalA.edges.map((e) => [inferredEdgeKey(e), e]));
-  const byKeyB = new Map(causalB.edges.map((e) => [inferredEdgeKey(e), e]));
-  const removed = causalA.edges.filter((e) => !byKeyB.has(inferredEdgeKey(e)));
-  const added = causalB.edges.filter((e) => !byKeyA.has(inferredEdgeKey(e)));
-  const kept = causalA.edges.filter((e) => byKeyB.has(inferredEdgeKey(e))).length;
+  const listA = semanticInferredKeys(causalA);
+  const listB = semanticInferredKeys(causalB);
+  const byKeyA = new Map(listA.map(({ key, edge }) => [key, edge]));
+  const byKeyB = new Map(listB.map(({ key, edge }) => [key, edge]));
+  const removed = listA.filter(({ key }) => !byKeyB.has(key)).map(({ edge }) => edge);
+  const added = listB.filter(({ key }) => !byKeyA.has(key)).map(({ edge }) => edge);
+  const kept = listA.filter(({ key }) => byKeyB.has(key)).length;
   return {
     inferred: {
       a: { nodes: causalA.nodes.length, edges: causalA.edges.length },
@@ -791,10 +812,16 @@ export function buildRouteMachine(clicks = []) {
     let e = edges.get(key);
     if (!e) { e = { from: from.id, to: to.id, count: 0, actionIds: [], noChange: from === to }; edges.set(key, e); }
     e.count += 1;
-    e.actionIds.push(c.id);
+    if (e.actionIds.length < 200) e.actionIds.push(c.id);
   }
   const edgeList = [...edges.values()];
-  const revisits = path.filter((id, i) => path.indexOf(id) !== i && path[i - 1] !== id).length;
+  let revisits = 0;
+  const seenRoutes = new Set();
+  for (let i = 0; i < path.length; i += 1) {
+    const id = path[i];
+    if (seenRoutes.has(id) && path[i - 1] !== id) revisits += 1;
+    seenRoutes.add(id);
+  }
   return {
     nodes, edges: edgeList, path, current: path[path.length - 1] ?? null,
     stats: { navigations: navs.length, routes: nodes.length, transitions: edgeList.length, revisits, nonNavClicks: clicks.length - navs.length },
