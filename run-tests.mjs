@@ -11,17 +11,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reapLeakedRelays } from './relay-control.mjs';
-import { removeDirSync, PREFIXES, scratchStats, killTree, listBrowserProcesses } from './scratch.mjs';
+import { removeDirSync, PREFIXES, killTree, listBrowserProcesses, readMarker, isPidAlive, isRealDir, profileInUse, norm } from './scratch.mjs';
 import { testRunFile } from './host-health.mjs';
-import { isIgnoredLeak, formatLeakNames } from './leak-ignore.mjs';
+import { isIgnoredLeak, formatLeakNames, splitRealTempGain } from './leak-ignore.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const realTmp = os.tmpdir();
 const root = fs.mkdtempSync(path.join(realTmp, 'webscout-testroot-'));
-const ours = (dir) => scratchStats({ baseDir: dir }).dirs; // our prefixes only: unrelated tools may create wl-* meanwhile
-const before = ours(realTmp);
-// Names, not just a count: "real temp gained 1 dir" is not enough to find which test made it.
-const namesIn = (dir) => { try { return new Set(fs.readdirSync(dir).filter((f) => PREFIXES.some((p) => f.startsWith(p)))); } catch { return new Set(); } };
+// Names, not just a count: "real temp gained 1 dir" is not enough to find which test made it. Our prefixes
+// only (unrelated tools may create wl-* meanwhile), directories only.
+const namesIn = (dir) => { try { return new Set(fs.readdirSync(dir).filter((f) => PREFIXES.some((p) => f.startsWith(p)) && isRealDir(path.join(dir, f)))); } catch { return new Set(); } };
 const namesBefore = namesIn(realTmp);
 
 const files = process.argv.slice(2);
@@ -49,18 +48,26 @@ const isLeak = (n) => !isIgnoredLeak(n, process.platform) && !BROWSER_TMP.test(n
 const leakedNames = fs.readdirSync(root).filter(isLeak);
 const left = leakedNames.length;
 // Browsers still pointing into the private root are leaks too: kill, then wipe.
-const orphans = listBrowserProcesses().filter((p) => p.commandLine.toLowerCase().includes(root.toLowerCase()));
+// (Not a scratch-guard watcher: it names the dir it waits on, and exits by itself once the dir is gone.)
+const orphans = listBrowserProcesses().filter((p) => p.commandLine.toLowerCase().includes(root.toLowerCase()) && !/scratch-guard\.mjs/.test(p.commandLine));
 for (const p of orphans) killTree(p.pid);
 if (left) console.error(`run-tests: leaked: ${formatLeakNames(leakedNames)}`);
 const ok = removeDirSync(root);
-const grew = ours(realTmp) - before;
-const gainedNames = [...namesIn(realTmp)].filter((n) => !namesBefore.has(n));
-console.error(`\nrun-tests: ${left} scratch entr${left === 1 ? 'y' : 'ies'} left in the private root${left ? ' (tests that leaked - fix them)' : ''}; ${orphans.length} orphan browser(s) killed; root ${ok ? 'wiped' : 'could NOT be fully wiped'}; real temp gained ${grew} web-scout dir(s)${gainedNames.length ? ` (${gainedNames.join(", ")})` : ""}.`);
+const newInRealTmp = [...namesIn(realTmp)].filter((n) => !namesBefore.has(n));
+// A dir a live browser started outside the run owns (an open "crv launch" tab, another project's e2e) is not
+// this run's leak - see splitRealTempGain.
+let procs = null;
+const { leaked: gainedNames, foreign } = splitRealTempGain(newInRealTmp, realTmp, root, {
+  readMarker, isAlive: isPidAlive, same: (a, b) => norm(a) === norm(b),
+  inUse: (dir) => profileInUse(dir, (procs ??= listBrowserProcesses())),
+});
+const grew = gainedNames.length;
+console.error(`\nrun-tests: ${left} scratch entr${left === 1 ? 'y' : 'ies'} left in the private root${left ? ' (tests that leaked - fix them)' : ''}; ${orphans.length} orphan browser(s) killed; root ${ok ? 'wiped' : 'could NOT be fully wiped'}; real temp gained ${grew} web-scout dir(s)${gainedNames.length ? ` (${gainedNames.join(", ")})` : ""}${foreign.length ? `; not counted: ${foreign.length} owned by a live browser started outside the run (${foreign.join(', ')})` : ''}.`);
 // Last-run record for the dashboard's "Test runs" panel. Written to the REAL temp dir (the private root is wiped).
 try {
   fs.writeFileSync(testRunFile(), JSON.stringify({
     at: new Date().toISOString(), exitStatus: r.status ?? null, leakedEntries: leakedNames, leakedCount: left, helpersStopped: reaped,
-    orphansKilled: orphans.length, rootWiped: ok, realTempGained: grew, failed: grew > 0 || orphans.length > 0 || left > 0 || (r.status ?? 1) !== 0,
+    orphansKilled: orphans.length, rootWiped: ok, realTempGained: grew, realTempForeign: foreign, failed: grew > 0 || orphans.length > 0 || left > 0 || (r.status ?? 1) !== 0,
   }));
 } catch { /* dashboard convenience only */ }
 if (grew > 0 || orphans.length || left > 0) {

@@ -97,7 +97,12 @@ test('CLI: "crv launch" opens a real tab with the activation params and the rela
   // "crv launch" leaves the tab open on purpose (that is the command); a test must not. The browser may
   // have handed off to another process, so kill by profile as well as by pid, then remove the profile.
   if (out.pid) killTree(out.pid);
-  for (const p of listBrowserProcesses().filter((x) => out.profile && x.commandLine.toLowerCase().includes(out.profile.toLowerCase()) && !/--type=/.test(x.commandLine))) killTree(p.pid);
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  if (out.profile) removeDirSync(out.profile, { quiet: true });
+  // (--user-data-dir: the profile's watcher names the dir too, and must live to remove it.)
+  for (const p of listBrowserProcesses().filter((x) => out.profile && x.commandLine.toLowerCase().includes(`--user-data-dir=${out.profile.toLowerCase()}`) && !/--type=/.test(x.commandLine))) killTree(p.pid);
+  // Nobody removes the profile here: its watcher (removeWhenGone) must, now that the browser is gone.
+  // Before, it stayed in the temp dir, and a suite run overlapping a tab counted it as a leak.
+  for (let i = 0; i < 75 && out.profile && fs.existsSync(out.profile); i += 1) await new Promise((resolve) => setTimeout(resolve, 200));
+  const profileLeft = out.profile && fs.existsSync(out.profile);
+  if (profileLeft) removeDirSync(out.profile, { quiet: true });
+  assert.equal(profileLeft, false, `the headless tab's profile outlived its browser: ${out.profile}`);
 });

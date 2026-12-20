@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { freePort } from './test-relay.mjs';
-import { createScratchDir, ownScratchDir, sweepStale, sweepFixtures, recordSweep, setOwner, isPidAlive, killTree } from './scratch.mjs';
+import { createScratchDir, ownScratchDir, sweepStale, sweepFixtures, recordSweep, setOwner, removeWhenGone, isPidAlive, killTree } from './scratch.mjs';
 import { jobHostPath, spawnInJob } from './win-job.mjs';
 import { acquireSlot } from './browser-slots.mjs';
 import { browserLedger, listProfileProcesses, listBrowserGroups, writeStatus, profileOf, killPids } from './browser-reaper.mjs';
@@ -466,9 +466,13 @@ export function buildLaunchUrl(target, agentName, relayPort) {
 // running after every suite run (9 processes, still burning CPU). On Windows a headless tab now
 // runs in its own Job Object with no owner and a hard lifetime (WEBSCOUT_CRV_HEADLESS_MAX_MS,
 // default 2 h), at below-normal priority with the same CPU cap as every headless browser.
+// Its profile is removed once that browser is gone (removeWhenGone in scratch.mjs): killed by
+// "browsers --kill", a test, or the lifetime cap, it no longer leaves its profile in the temp dir.
+// A headed tab's profile persists, as above.
 export async function launchTab(url, { headless = false } = {}) {
   const browserPath = findBrowser();
   if (!browserPath) throw new Error('no Chromium/Edge binary found (set WEBSCOUT_BROWSER)');
+  sweepQuietly(); // reclaims earlier headless tabs' profiles whose browser is gone, like every launchBrowser()
   let port = '0';
   try { port = new URL(url).port || '0'; } catch { /* keep '0' - still a valid, if shared, profile key */ }
   const profile = path.join(os.tmpdir(), `webscout-crv-tab-profile-${port}`);
@@ -482,13 +486,13 @@ export async function launchTab(url, { headless = false } = {}) {
     const maxLifetimeMs = envNum('WEBSCOUT_CRV_HEADLESS_MAX_MS', 2 * 60 * 60 * 1000);
     try {
       const job = await spawnInJob(browserPath, [...args, url], { ownerPid: 0, cpuPct: browserLimits().cpuPct, maxMs: maxLifetimeMs, detachHost: true });
-      try { setOwner(profile, job.hostPid); } catch { /* best-effort marker */ }
+      try { setOwner(profile, job.hostPid); removeWhenGone(profile, job.hostPid); } catch { /* best-effort marker */ }
       return { pid: job.pid, hostPid: job.hostPid, profile, browserPath, maxLifetimeMs };
     } catch (err) { warn(`job object unavailable for the headless tab (${err.message}); it will run until killed`); }
   }
   const child = spawn(browserPath, [...args, url], { stdio: 'ignore', detached: true, windowsHide: true });
   if (headless && child.pid) {
-    try { setOwner(profile, child.pid); } catch { /* best-effort marker */ }
+    try { setOwner(profile, child.pid); removeWhenGone(profile, child.pid); } catch { /* best-effort marker */ }
   }
   child.unref();
   return { pid: child.pid, profile, browserPath };

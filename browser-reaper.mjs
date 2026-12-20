@@ -149,6 +149,8 @@ export function reapBrowsers({ kill = false, all = false, procs } = {}) {
     killPids(pidsToKill);
     browserLedger({ ev: 'reap', groups: victims.length, processes: victims.reduce((s, g) => s + g.processes, 0), cpuSeconds: victims.reduce((s, g) => s + g.cpuSeconds, 0), all });
     try { sweepStale({ markerOnly: false, prefixes: ['webscout-browser-profile-'] }); } catch { /* dirs are the sweep's job anyway */ }
+    // Headless CRV tabs (--all) carry a marker naming their browser: now dead, so their profiles go too.
+    try { sweepStale({ markerOnly: true, prefixes: ['webscout-crv-tab-profile-'] }); } catch { /* the tab's own watcher is the other path */ }
   }
   const remaining = kill ? groups.filter((g) => !victims.includes(g)) : groups;
   const status = writeStatus(remaining, kill ? victims : []);

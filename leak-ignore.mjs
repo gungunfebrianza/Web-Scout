@@ -12,3 +12,23 @@ export const isIgnoredLeak = (name, platform = process.platform) =>
 // "a, b, ... +N more" - the CI log needs the names, not just a count.
 export const formatLeakNames = (names, max = 20) =>
   names.slice(0, max).join(', ') + (names.length > max ? `, +${names.length - max} more` : '');
+
+// Which of the web-scout dirs that appeared in the REAL temp dir during a run are the run's leak. A dir
+// whose owner is still alive (marker pid, or a browser running on it) and whose marker does not name this
+// run's private root was made by something running beside the suite - an operator's "crv launch" tab,
+// another project's e2e run - and is not the run's: counting it failed the suite whenever a CRV tab was
+// open. Anything the run's own processes made carries its root (scratch.mjs stamps runRoot), and every
+// process of the run has exited by the time this is asked, so a live owner without that stamp is foreign.
+//   deps: { readMarker(dir), isAlive(pid), inUse(dir), same(a, b) }
+export function splitRealTempGain(names, baseDir, runRoot, deps) {
+  const leaked = [];
+  const foreign = [];
+  for (const name of names) {
+    const full = `${baseDir.replace(/[\\/]+$/, '')}/${name}`;
+    const marker = deps.readMarker(full);
+    const fromRun = !!marker?.runRoot && deps.same(marker.runRoot, runRoot);
+    const live = (marker ? deps.isAlive(marker.pid) : false) || deps.inUse(full);
+    (live && !fromRun ? foreign : leaked).push(name);
+  }
+  return { leaked, foreign };
+}

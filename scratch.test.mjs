@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createScratchDir, ownScratchDir, withScratchDir, sweepStale, sweepFixtures, scratchStats, readMarker, isPidAlive, MARKER, HARNESS_VERSION } from './scratch.mjs';
+import { createScratchDir, ownScratchDir, withScratchDir, sweepStale, sweepFixtures, scratchStats, readMarker, isPidAlive, MARKER, HARNESS_VERSION, setOwner, removeWhenGone, profileInUse } from './scratch.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'webscout-scratchtest-base-'));
@@ -184,6 +184,58 @@ test('marker names the harness version and the copy that made the dir', () => {
   assert.equal(m.harness, HARNESS_VERSION);
   assert.equal(m.source, here);
   assert.ok(readMarker(d));
+});
+
+test('marker names the private run root it was made under (null outside a run)', () => {
+  const d = createScratchDir(PFX, { baseDir: base });
+  assert.equal(readMarker(d).runRoot, process.env.WEBSCOUT_TMPDIR || null);
+});
+
+// A stand-in for a headless "crv launch" browser: a detached node process carrying --user-data-dir=<dir>.
+const fakeTab = (dir) => {
+  const c = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)', '--', `--user-data-dir=${dir}`], { stdio: 'ignore', windowsHide: true, detached: true });
+  c.unref();
+  return c.pid;
+};
+const killed = async (pid) => { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } for (let i = 0; i < 50 && isPidAlive(pid); i += 1) await sleep(50); };
+
+test('removeWhenGone: a headless tab profile is removed once its browser is gone', async () => {
+  const dir = path.join(base, `webscout-crv-tab-profile-${process.pid}1`);
+  fs.mkdirSync(dir);
+  const pid = fakeTab(dir);
+  setOwner(dir, pid);
+  removeWhenGone(dir, pid);
+  await sleep(1500);
+  assert.ok(fs.existsSync(dir), 'kept while the browser runs');
+  await killed(pid);
+  for (let i = 0; i < 60 && fs.existsSync(dir); i += 1) await sleep(200);
+  assert.equal(fs.existsSync(dir), false, 'profile removed after the browser died');
+});
+
+test('removeWhenGone: a profile re-pointed at a newer live browser (relaunch on the same port) is kept', async () => {
+  const dir = path.join(base, `webscout-crv-tab-profile-${process.pid}2`);
+  fs.mkdirSync(dir);
+  const first = fakeTab(dir);
+  setOwner(dir, first);
+  removeWhenGone(dir, first);
+  const second = fakeTab(dir);
+  setOwner(dir, second);
+  try {
+    await killed(first);
+    await sleep(3000); // the watcher polls every second
+    assert.ok(fs.existsSync(dir), 'the relaunched tab still owns its profile');
+  } finally {
+    await killed(second);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('profileInUse matches --user-data-dir exactly, quoted or bare', () => {
+  const dir = path.join(base, 'webscout-crv-tab-profile-9');
+  assert.equal(profileInUse(dir, [{ commandLine: `chrome --headless=new --user-data-dir=${dir} about:blank` }]), true);
+  assert.equal(profileInUse(dir, [{ commandLine: `chrome --type=renderer --user-data-dir="${dir}"` }]), true);
+  assert.equal(profileInUse(dir, [{ commandLine: `chrome --user-data-dir=${dir}0` }]), false, 'a longer name is another profile');
+  assert.equal(profileInUse(dir, [{ commandLine: `node scratch-guard.mjs --when-gone 1 ${dir}` }]), false, 'the watcher naming the dir is not a browser on it');
 });
 
 test('scratchStats counts unmarked (older-harness) dirs as legacy', () => {

@@ -90,8 +90,11 @@ export function removeDirSync(dir, { attempts = 12, quiet = false } = {}) {
 }
 function isSymlink(p) { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } }
 
+// runRoot: the run-tests.mjs private root the creator ran under (null outside a test run). A dir in the
+// REAL temp dir whose marker names another root (or none) and whose owner is alive was made by something
+// running beside the suite - an operator's CRV tab, another project's e2e - not leaked by the run.
 function writeMarker(dir, pid) {
-  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ pid, createdAt: Date.now(), creator: process.pid, harness: HARNESS_VERSION, source: HARNESS_DIR }));
+  fs.writeFileSync(path.join(dir, MARKER), JSON.stringify({ pid, createdAt: Date.now(), creator: process.pid, harness: HARNESS_VERSION, source: HARNESS_DIR, runRoot: process.env.WEBSCOUT_TMPDIR || null }));
 }
 export function readMarker(dir) {
   try {
@@ -172,6 +175,21 @@ export function createScratchDir(prefix, { dir, ownerPid = process.pid, baseDir 
 
 // Re-points the marker at another owner - for a browser meant to outlive this process (crv launch).
 export function setOwner(dir, pid) { writeMarker(dir, pid); }
+
+// True while any process (browser root or child) runs with --user-data-dir=<dir>.
+const userDataDirOf = (commandLine) => { const m = /--user-data-dir=(?:"([^"]+)"|(\S+))/.exec(commandLine); return m ? (m[1] ?? m[2]) : null; };
+export function profileInUse(dir, procs = listBrowserProcesses()) {
+  const want = norm(dir);
+  return procs.some((p) => { const d = userDataDirOf(p.commandLine || ''); return !!d && norm(d) === want; });
+}
+
+// For a browser that outlives the process that launched it (a headless "crv launch" tab): a detached
+// watcher removes the profile once that browser is gone. Before, the profile stayed in the temp dir
+// after the tab was killed until some later launchBrowser() happened to sweep it - and a suite run
+// that overlapped the tab counted it as its own leak.
+export function removeWhenGone(dir, pid) {
+  try { spawn(process.execPath, [GUARD, '--when-gone', String(pid), dir], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch { /* the sweep is the backstop */ }
+}
 
 // Registers a dir (and optional child pids) for cleanup on exit/signals. Returns
 // { dir, track(pid), dispose() }. dispose() is idempotent: tree-kill, then delete.
