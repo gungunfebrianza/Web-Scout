@@ -531,6 +531,8 @@ Usage: node tools/web-scout/cli.mjs <command> [args...]
                                    the tab-collision incident this command exists to avoid. Headed by
                                    default (--headless for no visible window); the tab is NOT closed
                                    by this command or by "session end" - close it yourself when done.
+                                   A --headless tab's profile (webscout-crv-tab-profile-<port>) is
+                                   removed once its browser is gone; a headed tab's is kept.
   idb diff <idA> <idB> [--to-expect]
                                    compute + PERSIST the diff between two persisted snapshots -
   idb diff-golden <name> <idB> [--to-expect]
