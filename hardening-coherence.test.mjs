@@ -332,6 +332,18 @@ test('relay live: CSP headers on /dashboard, diff toExpect, action-scoped crv ru
     // Wave 7: cleanup validates session existence up front
     const missingCleanup = await api('POST', '/sessions/999999/cleanup', { stores: ['notes'], keysByStore: { notes: ['k1'] } });
     assert.equal(missingCleanup.status, 404);
+
+    // Follow-up: macro delete immediately invalidates analyticsCache (no 30s lag) and /health?fresh=1 succeeds
+    const beforeDel = await api('GET', '/analytics');
+    assert.equal(beforeDel.json.ok, true);
+    const macrosBefore = beforeDel.json.result.totals.macros;
+    const delRes = await api('DELETE', `/macros/${mid}`);
+    assert.equal(delRes.json.ok, true);
+    const afterDel = await api('GET', '/analytics');
+    assert.equal(afterDel.json.result.totals.macros, macrosBefore - 1, 'macro deletion immediately invalidates analyticsCache');
+    const freshHealth = await api('GET', '/health?fresh=1');
+    assert.equal(freshHealth.json.ok, true);
+    assert.ok(Array.isArray(freshHealth.json.result.relay.stale_source_files));
   } finally {
     tab.close();
     await relay.stop();
@@ -393,6 +405,11 @@ test('Wave 5-7: db pruneOldResults preserves delivered_bytes, findRedundantCalls
 
   const hits = dbApi.searchActions('search-needle-xyz', { limit: 10 });
   assert.ok(hits.some((h) => h.actionId === a1 && h.sessionId === s.id));
+  // Short (<3 char) query falls back cleanly to SQL scan; pruned result text is no longer returned by FTS5
+  const shortHits = dbApi.searchActions('xy', { limit: 10 });
+  assert.ok(shortHits.some((h) => h.actionId === a1));
+  const prunedResultHits = dbApi.searchActions('hello', { limit: 10 });
+  assert.equal(prunedResultHits.some((h) => h.actionId === a1), false, 'pruned result text removed from FTS5 index');
 });
 
 test('Wave 5-7: friction integrity, notice fix, help boundary, viz route/fs.patch, report verdict/cycles, calibration hot-reload', () => {

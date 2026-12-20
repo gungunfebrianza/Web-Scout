@@ -2011,7 +2011,7 @@ function correlatedEvidenceForAction(a) {
   return { console: consoleHits, net: netHits };
 }
 
-function correlatedEvidenceHtml(a) {
+function correlatedEvidenceInnerHtml(a) {
   const ev = correlatedEvidenceForAction(a);
   if (!ev.console.length && !ev.net.length) return '';
   const items = [];
@@ -2026,6 +2026,17 @@ function correlatedEvidenceHtml(a) {
     items.push(`<div class="${cls}">[net:${esc(n.method)} ${esc(st)}] ${fmtTime(n.occurred_at)} &mdash; ${esc(clip(n.url || '', 160))}${n.duration_ms != null ? ` (${n.duration_ms}ms)` : ''}</div>`);
   }
   return `<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-hud);"><strong>correlated page evidence (${ev.console.length} console, ${ev.net.length} net)</strong><div style="font-size:11px;margin-top:3px;display:flex;flex-direction:column;gap:2px;">${items.join('')}</div></div>`;
+}
+
+function correlatedEvidenceHtml(a) {
+  return `<div class="act-correlated-evidence" data-action-id="${a.id}">${correlatedEvidenceInnerHtml(a)}</div>`;
+}
+
+function refreshOpenCorrelatedEvidence() {
+  for (const slot of document.querySelectorAll('#actionsTable tbody .act-correlated-evidence[data-action-id]')) {
+    const a = actionById(Number(slot.dataset.actionId));
+    if (a) slot.innerHTML = correlatedEvidenceInnerHtml(a);
+  }
 }
 
 async function actionDetailHtml(a) {
@@ -2969,6 +2980,7 @@ function renderConsole(entries) {
   const body = document.querySelector('#consoleTable tbody');
   body.innerHTML = entries.map((c) => `<tr><td class="${levelAccentClass(c.level)}">${fmtTime(c.occurred_at)}</td><td>${esc(c.agent_name)}</td><td class="level-${esc(c.level)}">${esc(c.level)}</td><td>${esc(c.message)}</td></tr>`).join('');
   renderConsoleErrorTrend(entries);
+  refreshOpenCorrelatedEvidence();
 }
 
 // Bucketed the same way as the HUD sparkline (renderSparkline) - a burst of
@@ -3028,6 +3040,7 @@ function renderNet(entries) {
   }).join('');
   renderNetLatencyStrip(entries);
   renderNetWaterfall(entries);
+  refreshOpenCorrelatedEvidence();
 }
 
 // DevTools-style waterfall: each request is a bar offset by its own start
@@ -3228,16 +3241,23 @@ function renderVerityRuns(runs) {
 }
 
 let lastMacrosFp = null;
+const expandedMacroIds = new Set();
 async function refreshMacros({ force = false } = {}) {
   const macros = await api('GET', '/macros?risk=1&health=1');
   lastMacros = macros;
   el('macrosEmpty').hidden = macros.length > 0;
   const body = document.querySelector('#macrosTable tbody');
-  const fp = JSON.stringify(macros.map((m) => [m.id, m.name, m.steps.length, m.steps_cost_est, m.risk?.riskySteps, m.health?.lastRun?.at, m.health?.lastRun?.ok, m.health?.lastRun?.failedStep?.step]));
+  const fp = JSON.stringify(macros.map((m) => [
+    m.id, m.name, m.steps.length,
+    m.steps.map((s) => `${s.type}:${s.params?.selector ?? ''}`).join('|'),
+    m.steps_cost_est, m.risk?.riskySteps,
+    m.health?.lastRun?.at, m.health?.lastRun?.ok, m.health?.lastRun?.failedStep?.step,
+  ]));
   // Preserve open macro step inspector when nothing changed on the 3s poll.
-  if (!force && fp === lastMacrosFp && body.querySelector('tr.detail-row')) return;
   if (!force && fp === lastMacrosFp) return;
   lastMacrosFp = fp;
+  const liveIds = new Set(macros.map((m) => m.id));
+  for (const id of [...expandedMacroIds]) if (!liveIds.has(id)) expandedMacroIds.delete(id);
   body.innerHTML = '';
   for (const m of macros) {
     const tr = document.createElement('tr');
@@ -3249,6 +3269,15 @@ async function refreshMacros({ force = false } = {}) {
     const compactedTotal = (m.compacted_steps_removed || 0) + (m.templated_steps_removed || 0);
     const compactedText = compactedTotal ? `${compactedTotal}` : '-';
     tr.innerHTML = `<td>${esc(m.id)}</td><td>${esc(m.name)}</td><td>${m.steps.length}</td><td class="muted">${estCostText}</td><td class="muted">${compactedText}</td><td>${esc(m.source_session_id ?? '')}</td><td>${fmtTime(m.created_at)}</td><td class="muted" title="${m.risk?.worst ? esc(`worst: step ${m.risk.worst.stepIndex} ${m.risk.worst.selector} (failed ${m.risk.worst.failCount}x)`) : ''}">${m.risk?.riskySteps ? `${m.risk.riskySteps} risky` : '-'}</td><td class="muted">${lastRunText}</td><td><button class="runMacroBtn">Run</button> <button class="delMacroBtn">Delete</button></td>`;
+    const openInspector = () => {
+      const detailRow = document.createElement('tr');
+      detailRow.className = 'detail-row';
+      const td = document.createElement('td');
+      td.colSpan = tr.children.length;
+      td.appendChild(renderMacroStepInspector(m));
+      detailRow.appendChild(td);
+      tr.after(detailRow);
+    };
     tr.querySelector('.runMacroBtn').addEventListener('click', async (e) => {
       e.stopPropagation();
       try {
@@ -3262,21 +3291,22 @@ async function refreshMacros({ force = false } = {}) {
     tr.querySelector('.delMacroBtn').addEventListener('click', async (e) => {
       e.stopPropagation();
       if (!confirm(`Delete macro "${m.name}"?`)) return;
+      expandedMacroIds.delete(m.id);
       await api('DELETE', `/macros/${m.id}`);
       await refreshMacros({ force: true });
     });
     tr.addEventListener('click', () => {
       const existing = tr.nextElementSibling;
-      if (existing && existing.classList.contains('detail-row')) { existing.remove(); return; }
-      const detailRow = document.createElement('tr');
-      detailRow.className = 'detail-row';
-      const td = document.createElement('td');
-      td.colSpan = tr.children.length;
-      td.appendChild(renderMacroStepInspector(m));
-      detailRow.appendChild(td);
-      tr.after(detailRow);
+      if (existing && existing.classList.contains('detail-row')) {
+        existing.remove();
+        expandedMacroIds.delete(m.id);
+        return;
+      }
+      expandedMacroIds.add(m.id);
+      openInspector();
     });
     body.appendChild(tr);
+    if (expandedMacroIds.has(m.id)) openInspector();
   }
   panelTickSig('macrosSection', `${macros.length}:${macros.map((m) => m.id).join(',')}`);
 }

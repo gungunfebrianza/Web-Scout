@@ -1182,7 +1182,9 @@ export function logAction({ sessionId, type, params, result, ok, error, startedA
       errorClass ?? null,
       fKey,
     );
-    return Number(info.lastInsertRowid);
+    const id = Number(info.lastInsertRowid);
+    ftsIndexAction(id, type, error, paramsJson, resultJson);
+    return id;
   });
 }
 
@@ -1777,27 +1779,110 @@ const stmtSearchActions = db.prepare(`
   ORDER BY s.id DESC, a.id DESC
   LIMIT ?
 `);
+const FTS_TEXT_CAP = 16384;
+let ftsEnabled = false;
+let ftsBackfilled = false;
+let stmtFtsInsert = null;
+let stmtFtsDelete = null;
+let stmtFtsCount = null;
+let stmtSearchActionsFts = null;
+
+try {
+  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS actions_fts USING fts5(type, error, params_text, result_text, tokenize='trigram')`);
+  stmtFtsInsert = db.prepare('INSERT OR REPLACE INTO actions_fts (rowid, type, error, params_text, result_text) VALUES (?, ?, ?, ?, ?)');
+  stmtFtsDelete = db.prepare('DELETE FROM actions_fts WHERE rowid = ?');
+  stmtFtsCount = db.prepare('SELECT COUNT(*) AS n FROM actions_fts');
+  stmtSearchActionsFts = db.prepare(`
+    SELECT s.id AS sessionId, s.goal AS sessionGoal, s.status AS sessionStatus,
+           a.id AS actionId, a.type AS type, a.ok AS ok, a.started_at AS startedAt,
+           a.error AS error,
+           COALESCE(a.params_json, pb.json, '') AS paramsText,
+           CASE WHEN a.type = 'dom.screenshot' THEN '' ELSE COALESCE(a.result_json, rb.json, '') END AS resultText
+    FROM actions_fts f
+    JOIN actions a ON a.id = f.rowid
+    JOIN sessions s ON s.id = a.session_id
+    LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+    LEFT JOIN result_blobs rb ON a.type != 'dom.screenshot' AND a.result_json IS NULL AND a.result_hash = rb.hash
+    WHERE actions_fts MATCH ?
+    ORDER BY s.id DESC, a.id DESC
+    LIMIT ?
+  `);
+  ftsEnabled = true;
+} catch {
+  ftsEnabled = false;
+}
+
+function ftsClip(text) {
+  if (!text) return '';
+  return text.length > FTS_TEXT_CAP ? text.slice(0, FTS_TEXT_CAP) : text;
+}
+
+function ftsIndexAction(id, type, error, paramsJson, resultJson) {
+  if (!ftsEnabled) return;
+  try {
+    stmtFtsInsert.run(
+      Number(id),
+      type ?? '',
+      ftsClip(error ?? ''),
+      ftsClip(paramsJson ?? ''),
+      type === 'dom.screenshot' ? '' : ftsClip(resultJson ?? ''),
+    );
+  } catch { /* best-effort index */ }
+}
+
+function ensureFtsBackfilled() {
+  if (!ftsEnabled || ftsBackfilled) return;
+  ftsBackfilled = true;
+  try {
+    const ftsRows = stmtFtsCount.get()?.n ?? 0;
+    const totalActions = countActions();
+    if (ftsRows >= totalActions) return;
+    const missing = db.prepare(`
+      SELECT a.id, a.type, a.error,
+             COALESCE(a.params_json, pb.json, '') AS paramsText,
+             CASE WHEN a.type = 'dom.screenshot' THEN '' ELSE COALESCE(a.result_json, rb.json, '') END AS resultText
+      FROM actions a
+      LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+      LEFT JOIN result_blobs rb ON a.type != 'dom.screenshot' AND a.result_json IS NULL AND a.result_hash = rb.hash
+      WHERE a.id NOT IN (SELECT rowid FROM actions_fts)
+    `).all();
+    if (!missing.length) return;
+    withImmediateTx(() => {
+      for (const r of missing) ftsIndexAction(r.id, r.type, r.error, r.paramsText, r.resultText);
+    });
+  } catch { /* fallback remains active */ }
+}
+
+function formatSearchRow(r, q) {
+  const haystack = [r.type, r.paramsText, r.resultText, r.error].filter(Boolean).join(' ');
+  const idx = haystack.toLowerCase().indexOf(q);
+  const snippet = idx >= 0
+    ? haystack.slice(Math.max(0, idx - 40), idx + q.length + 80)
+    : haystack.slice(0, 120);
+  return {
+    sessionId: r.sessionId,
+    sessionGoal: r.sessionGoal,
+    sessionStatus: r.sessionStatus,
+    actionId: r.actionId,
+    type: r.type,
+    ok: r.ok,
+    startedAt: r.startedAt,
+    snippet,
+  };
+}
+
 export function searchActions(query, { limit = 200 } = {}) {
   const q = String(query ?? '').trim().toLowerCase();
   if (!q) return [];
   const lim = Math.min(Math.max(Number(limit) || 200, 1), 1000);
-  return stmtSearchActions.all(q, q, q, q, lim).map((r) => {
-    const haystack = [r.type, r.paramsText, r.resultText, r.error].filter(Boolean).join(' ');
-    const idx = haystack.toLowerCase().indexOf(q);
-    const snippet = idx >= 0
-      ? haystack.slice(Math.max(0, idx - 40), idx + q.length + 80)
-      : haystack.slice(0, 120);
-    return {
-      sessionId: r.sessionId,
-      sessionGoal: r.sessionGoal,
-      sessionStatus: r.sessionStatus,
-      actionId: r.actionId,
-      type: r.type,
-      ok: r.ok,
-      startedAt: r.startedAt,
-      snippet,
-    };
-  });
+  if (ftsEnabled && q.length >= 3) {
+    ensureFtsBackfilled();
+    try {
+      const ftsQuery = `"${q.replace(/"/g, '""')}"`;
+      return stmtSearchActionsFts.all(ftsQuery, lim).map((r) => formatSearchRow(r, q));
+    } catch { /* fall through to INSTR scan */ }
+  }
+  return stmtSearchActions.all(q, q, q, q, lim).map((r) => formatSearchRow(r, q));
 }
 
 // ---------- state snapshots ----------
@@ -2729,6 +2814,7 @@ export function pruneOldReadRows({ days, types, dryRun = true } = {}) {
     for (let i = 0; i < ids.length; i += 500) {
       const chunk = ids.slice(i, i + 500);
       db.prepare(`DELETE FROM actions WHERE id IN (${chunk.map(() => '?').join(',')})`).run(...chunk);
+      if (ftsEnabled) for (const id of chunk) stmtFtsDelete.run(id);
     }
     gcUnreferencedBlobs();
     return summary;
@@ -2764,6 +2850,15 @@ export function pruneOldResults({ days, dryRun = true } = {}) {
       const chunk = ids.slice(i, i + 500);
       // Preserve historical token/byte accounting in delivered_bytes BEFORE nulling result_json/result_hash.
       db.prepare(`UPDATE actions SET delivered_bytes = COALESCE(delivered_bytes, LENGTH(result_json), (SELECT byte_length FROM result_blobs WHERE hash = actions.result_hash), 0), result_json = NULL, result_hash = NULL WHERE id IN (${chunk.map(() => '?').join(',')})`).run(...chunk);
+      if (ftsEnabled) {
+        const refreshed = db.prepare(`
+          SELECT a.id, a.type, a.error, COALESCE(a.params_json, pb.json, '') AS paramsText
+          FROM actions a
+          LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+          WHERE a.id IN (${chunk.map(() => '?').join(',')})
+        `).all(...chunk);
+        for (const r of refreshed) ftsIndexAction(r.id, r.type, r.error, r.paramsText, '');
+      }
     }
     gcUnreferencedBlobs();
     return summary;

@@ -314,9 +314,9 @@ for (const f of RELAY_SOURCE_FILES) {
 }
 const STALE_CHECK_TTL_MS = 2000;
 let staleCheckCache = { at: 0, files: [] };
-function getStaleSourceFiles() {
+function getStaleSourceFiles({ fresh = false } = {}) {
   const now = Date.now();
-  if (now - staleCheckCache.at < STALE_CHECK_TTL_MS) return staleCheckCache.files;
+  if (!fresh && now - staleCheckCache.at < STALE_CHECK_TTL_MS) return staleCheckCache.files;
   const files = [];
   for (const [f, bootMtime] of bootSourceMtimes) {
     try { if (fs.statSync(path.join(__dirname, f)).mtimeMs > bootMtime) files.push(f); } catch { /* deleted mid-run */ }
@@ -337,6 +337,7 @@ function getStaleSourceFiles() {
 const MAX_SSE_CLIENTS = 64;
 function broadcastUpdate(kind, sessionId, extra = {}) {
   if (kind === 'macro' || kind === 'analytics') macroCandidateCache = null;
+  if (kind === 'macro' || kind === 'analytics' || kind === 'verity' || kind === 'session') dropAnalyticsCache();
   const payload = `event: update\ndata: ${JSON.stringify({ kind, sessionId, ...extra })}\n\n`;
   for (const res of sseClients) {
     if (res.destroyed || res.writableEnded) { sseClients.delete(res); continue; }
@@ -2901,7 +2902,8 @@ const routes = [
     // retrying and investigate instead.
     method: 'GET',
     pattern: /^\/health$/,
-    handler: async () => {
+    handler: async (req) => {
+      const fresh = new URL(req.url, `http://${HOST}`).searchParams.get('fresh') === '1';
       const detail = agentsDetail();
       // Real incident this round: two agent connections (same relay, different
       // agent names) reported two different origins, and nothing surfaced it
@@ -2913,7 +2915,7 @@ const routes = [
         status: 'ok', agents_connected: connectedAgentNames(), agents_detail: detail, stale_agents: staleAgentNames(), active_session: dbApi.getCurrentSession(), db_version_drift: await getDbVersionDrift(), pending_command_count: pending.size,
         ...(distinctOrigins.length > 1 ? { origin_conflict: `connected agents report ${distinctOrigins.length} different origins (${distinctOrigins.join(', ')}) - double-check which agent a command actually targets before mutating anything` } : {}),
         // stale_source_files non-empty = this process is running OLDER code than what is on disk - restart it (`relay restart`).
-        relay: { pid: process.pid, started_at: RELAY_STARTED_AT.toISOString(), uptime_seconds: Math.round((Date.now() - RELAY_STARTED_AT.getTime()) / 1000), stale_source_files: getStaleSourceFiles(), events_24h: summarizeRelayEvents(readRelayEvents(PORT)) },
+        relay: { pid: process.pid, started_at: RELAY_STARTED_AT.toISOString(), uptime_seconds: Math.round((Date.now() - RELAY_STARTED_AT.getTime()) / 1000), stale_source_files: getStaleSourceFiles({ fresh }), events_24h: summarizeRelayEvents(readRelayEvents(PORT)) },
       };
     },
   },

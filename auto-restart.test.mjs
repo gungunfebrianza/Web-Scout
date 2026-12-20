@@ -32,8 +32,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function makeStale() {
   const future = new Date(Date.now() + 60_000);
   fs.utimesSync(path.join(tmp, 'report.mjs'), future, future);
-  await sleep(2300); // the relay caches its mtime check for ~2s
-  assert.deepEqual((await health()).relay.stale_source_files, ['report.mjs']);
+  // The relay caches its mtime check for ~2s; wait past the TTL and poll briefly so parallel CPU
+  // scheduling jitter never causes a false failure while still exercising real cache expiry.
+  await sleep(2100);
+  const deadline = Date.now() + 3000;
+  let stale = (await health()).relay.stale_source_files;
+  while (stale.length === 0 && Date.now() < deadline) {
+    await sleep(150);
+    stale = (await health()).relay.stale_source_files;
+  }
+  assert.deepEqual(stale, ['report.mjs']);
 }
 
 before(async () => {
