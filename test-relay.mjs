@@ -44,7 +44,11 @@ async function waitForHealth(base, child, timeoutMs = 15000) {
     if (child.exitCode !== null) throw new Error(`test relay exited early with code ${child.exitCode}`);
     try {
       const res = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
-      if (res.ok) return;
+      // Another test file's relay can win the race for the port this one was handed: it answers /health
+      // while ours is still dying of EADDRINUSE, and the test then ran against a stranger's database
+      // ("a session is already active ... 'seed history'" from another file). Only our own pid counts.
+      const pid = res.ok ? (await res.json().catch(() => null))?.result?.relay?.pid : undefined;
+      if (res.ok && (pid === undefined || pid === child.pid)) return;
     } catch { /* not up yet */ }
     await new Promise((r) => setTimeout(r, 100));
   }
