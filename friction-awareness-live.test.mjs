@@ -8,7 +8,9 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { startTestRelay, connectFakeAgent } from './test-relay.mjs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startTestRelay, connectFakeAgent, spawnAsync } from './test-relay.mjs';
 
 async function withRelay(fn, { handlers = {}, envOverride = {}, origin } = {}) {
   const relay = await startTestRelay({ env: envOverride });
@@ -288,4 +290,47 @@ test('macro nudge: same selectors are called out as a stronger match', async () 
     const nudged = await click('#two');
     assert.match(nudged.res.headers.get('x-webscout-macro-match') ?? '', /same selectors\/stores/);
   }, { handlers: { 'dom.click': () => ({ clicked: true, mutated: false }) } });
+});
+
+test('session end: no "consider macro record" nudge once a macro was recorded from that session (HTTP and CLI)', async () => {
+  const relay = await startTestRelay();
+  const tab = await connectFakeAgent(relay.port, { 'dom.click': () => ({ clicked: true, mutated: false }) });
+  const api = async (method, route, body) => {
+    const res = await fetch(`http://127.0.0.1:${relay.port}${route}`, { method, headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined });
+    const json = await res.json();
+    if (!json.ok) throw new Error(json.error || `request failed: ${route}`);
+    return json.result;
+  };
+  const cli = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cli.mjs');
+  const fiveClicks = async () => { for (const s of ['#a', '#b', '#c', '#d', '#e']) await api('POST', '/command', { type: 'dom.click', params: { selector: s } }); };
+  try {
+    // Control: 5 replayable actions, nothing recorded - the nudge and the "record it" step stay.
+    const plain = await api('POST', '/sessions', { goal: 'not recorded', context: 'friction-awareness-live.test.mjs', briefing: false });
+    await fiveClicks();
+    const plainEnd = await spawnAsync([cli, 'session', 'end', String(plain.id)], { env: relay.env });
+    assert.equal(plainEnd.status, 0, plainEnd.stderr);
+    assert.match(plainEnd.stderr, /consider "macro record/);
+    assert.match(plainEnd.stderr, /record it/);
+
+    // Same shape, but `macro record` ran for the session before it ended.
+    const rec = await api('POST', '/sessions', { goal: 'recorded', context: 'friction-awareness-live.test.mjs', briefing: false });
+    await fiveClicks();
+    const macro = await api('POST', '/macros', { name: 'already-saved', sessionId: rec.id });
+    const ended = await api('POST', `/sessions/${rec.id}/end`);
+    assert.equal(ended.replayableActionCount, 5);
+    assert.equal(ended.suggestMacroRecord, false);
+    assert.deepEqual(ended.macrosRecorded, [{ id: macro.id, name: 'already-saved' }]);
+    assert.ok(!ended.next.some((n) => /macro record/.test(n.cli)), JSON.stringify(ended.next));
+
+    const rec2 = await api('POST', '/sessions', { goal: 'recorded, CLI end', context: 'friction-awareness-live.test.mjs', briefing: false });
+    await fiveClicks();
+    await api('POST', '/macros', { name: 'saved-too', sessionId: rec2.id });
+    const cliEnd = await spawnAsync([cli, 'session', 'end', String(rec2.id)], { env: relay.env });
+    assert.equal(cliEnd.status, 0, cliEnd.stderr);
+    assert.doesNotMatch(cliEnd.stderr, /consider "macro record/);
+    assert.doesNotMatch(cliEnd.stderr, /record it/);
+  } finally {
+    await tab.close();
+    await relay.stop();
+  }
 });

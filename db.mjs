@@ -2226,6 +2226,7 @@ const stmtInsertMacro = db.prepare('INSERT INTO macros (name, source_session_id,
 const stmtGetMacro = db.prepare('SELECT * FROM macros WHERE id = ?');
 const stmtListMacros = db.prepare('SELECT * FROM macros ORDER BY id DESC');
 const stmtDeleteMacro = db.prepare('DELETE FROM macros WHERE id = ?');
+const stmtMacrosFromSession = db.prepare('SELECT id, name FROM macros WHERE source_session_id = ? ORDER BY id');
 
 // ---------- content-addressed macro STEP storage ----------
 //
@@ -2460,6 +2461,12 @@ export function getMacro(id) {
 
 export function listMacros() {
   return stmtListMacros.all().map(hydrateMacro);
+}
+
+// [{ id, name }] of the macros recorded from one session - "session end" stops suggesting `macro record`
+// once there is one.
+export function listMacrosFromSession(sessionId) {
+  return stmtMacrosFromSession.all(Number(sessionId)).map((r) => ({ id: r.id, name: r.name }));
 }
 
 export function deleteMacro(id) {

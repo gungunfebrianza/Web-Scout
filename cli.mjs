@@ -304,7 +304,8 @@ async function handleSession(sub, rawArgs) {
         console.error(`WARNING: --trace export failed: ${err.message}`);
       }
     }
-    if (ended.replayableActionCount >= 5) {
+    // suggestMacroRecord is false once a macro was recorded from this session (absent on an older relay).
+    if (ended.replayableActionCount >= 5 && ended.suggestMacroRecord !== false) {
       console.error(`${ended.replayableActionCount} replayable action(s) this session - consider "macro record \\"<name>\\" ${ended.id}" if this shape (seed/verify/cleanup, etc.) will repeat.`);
     }
     if (ended.emergentFriction?.length) {

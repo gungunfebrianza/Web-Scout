@@ -92,6 +92,10 @@ export function sessionsRoutes(d) {
       // session is exactly the shape the NEXT phase needs again, and
       // `macro record` (which already exists) has no prompt pointing at it.
       const replayableActionCount = dbApi.listSessionActionMeta(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
+      // ...unless it already was: "consider macro record" (and the "record it" next step) right after the
+      // caller ran `macro record` for this very session read as if the recording had not happened.
+      const macrosRecorded = dbApi.listMacrosFromSession(sessionId);
+      const suggestMacroRecord = replayableActionCount >= 5 && !macrosRecorded.length;
       // Computed before endSession/dropSessionMemory - listActions works on an ended
       // session too, but this reads naturally as "one last look at what this session did".
       const emergentFriction = emergentFrictionForSession(sessionId);
@@ -117,7 +121,7 @@ export function sessionsRoutes(d) {
       broadcastUpdate('session', null);
       // The end of a session is when the person has the most to act on: what to save, what to mark fixed, what to read.
       const next = [
-        ...(replayableActionCount >= 5 ? [notices.macroRecordCommand(sessionId)] : []),
+        ...(suggestMacroRecord ? [notices.macroRecordCommand(sessionId)] : []),
         ...resolveSuggestions.slice(0, 3).map((x) => notices.fixedCommand(x.type, x.selector)),
         notices.reportCommand(sessionId),
         notices.checkCommand(),
@@ -133,7 +137,7 @@ export function sessionsRoutes(d) {
           if (leftover > 0) warnings.push(`uncleaned ${path.basename(mf)} has ${leftover} seeded row(s) - run "crv cleanup" to remove synthetic test data`);
         }
       } catch { /* best-effort */ }
-      return { ...session, replayableActionCount, savingsReceipt, ...(emergentFriction.length ? { emergentFriction } : {}), ...(resolveSuggestions.length ? { resolveSuggestions } : {}), ...(appliedResolutions.length ? { appliedResolutions } : {}), ...(warnings.length ? { warnings } : {}), next };
+      return { ...session, replayableActionCount, suggestMacroRecord, ...(macrosRecorded.length ? { macrosRecorded } : {}), savingsReceipt, ...(emergentFriction.length ? { emergentFriction } : {}), ...(resolveSuggestions.length ? { resolveSuggestions } : {}), ...(appliedResolutions.length ? { appliedResolutions } : {}), ...(warnings.length ? { warnings } : {}), next };
     },
   },
   { method: 'GET', pattern: /^\/sessions$/, handler: async () => dbApi.listSessions() },
