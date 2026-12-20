@@ -45,6 +45,10 @@
     animation: scan-drift 8s linear infinite;
     mix-blend-mode: overlay;
   }
+  body.session-idle::before { animation: none; }
+  @media (prefers-reduced-motion: reduce) {
+    body::before { animation: none; }
+  }
   @keyframes scan-drift { 0% { background-position: 0 0; } 100% { background-position: 0 60px; } }
   h1 { font-family: var(--font-display); font-size: 18px; letter-spacing: .12em; text-transform: uppercase; margin: 0; color: var(--accent-predator); text-shadow: 0 0 8px rgba(255,157,0,.35); transition: color .3s, text-shadow .3s; }
   body.relay-down h1 { color: var(--accent-danger); text-shadow: var(--glow-danger); }
@@ -1505,7 +1509,7 @@ function downloadFile(name, text, mime) {
   a.href = url;
   a.download = name;
   a.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 // One-line "what did this action touch" summary - the Type column already
@@ -1544,29 +1548,34 @@ function actionToCli(a) {
   const timeout = flag('timeout', p.timeoutMs);
   const c = (rest) => `${CLI_PREFIX} ${rest}`;
   switch (a.type) {
-    case 'dom.query': return c(`dom query ${shq(p.selector)}${flag('full', p.full)}${flag('meta', p.meta)}`);
+    case 'dom.query': return c(`dom query ${shq(p.selector)}${flag('full', p.full)}${flag('meta', p.meta)}${Array.isArray(p.pick) && p.pick.length ? flag('pick', p.pick.join(',')) : ''}`);
+    case 'dom.extractAll': return c(`dom extract-all ${shq(p.selector)}${Array.isArray(p.fields) && p.fields.length ? flag('fields', p.fields.join(',')) : ''}`);
     case 'dom.click': return c(`dom click ${shq(p.selector)}${nth}`);
+    case 'dom.clickWait': return c(`dom click-wait ${shq(p.selector)}${nth}${flag('wait-selector', p.waitSelector)}${flag('text', p.text)}${timeout}${flag('changed', p.changed)}${flag('stable', p.stable)}${flag('stable-count', p.stableCount)}`);
+    case 'dom.drag': return c(`dom drag ${shq(p.selector)}${flag('to', p.to)}${nth}${flag('to-nth', p.toNth)}`);
     case 'dom.fill': return c(`dom fill ${shq(p.selector)} ${shq(p.value ?? '')}${nth}`);
     case 'dom.rect': return c(`dom rect ${shq(p.selector)}`);
     case 'dom.computedStyle': return c(`dom style ${shq(p.selector)}${p.properties ? ' ' + shq(p.properties.join(',')) : ''}`);
     case 'dom.wait': return c(`dom wait ${shq(p.selector)}${flag('text', p.text)}${timeout}${flag('changed', p.changed)}${flag('stable', p.stable)}${flag('stable-count', p.stableCount)}`);
     case 'dom.settle': return c(`dom settle${p.selector ? ' ' + shq(p.selector) : ''}${flag('quiet-ms', p.quietMs)}${timeout}`);
     case 'dom.screenshot': return c(`dom screenshot ${shq(p.selector)}`);
-    case 'react.inspect': return c(`react inspect ${shq(p.selector)}${nth}`);
+    case 'css.hasRule': return c(`css has-rule ${shq(p.selector)}${flag('sheet', p.sheet)}`);
+    case 'react.inspect': return c(`react inspect ${shq(p.selector)}${nth}${Array.isArray(p.pick) && p.pick.length ? flag('pick', p.pick.join(',')) : ''}`);
     case 'react.tree': return c(`react tree ${shq(p.selector)}${nth}${p.maxDepth !== undefined && p.maxDepth !== null ? ' ' + p.maxDepth : ''}`);
-    case 'idb.list': return c('idb list');
-    case 'idb.dump': return c(`idb dump ${shq(p.store)}${p.where ? flag('where', JSON.stringify(p.where)) : ''}${p.fields ? flag('fields', p.fields.join(',')) : ''}${flag('limit', p.limit)}`);
-    case 'idb.get': return c(`idb get ${shq(p.store)} ${shq(JSON.stringify(p.key))}`);
-    case 'idb.put': return c(`idb put ${shq(p.store)} ${shq(JSON.stringify(p.row))}`);
+    case 'idb.list': return c(`idb list${Array.isArray(p.stores) && p.stores.length ? flag('stores', p.stores.join(',')) : ''}${flag('non-empty', p.nonEmpty)}`);
+    case 'idb.dump': return c(`idb dump ${shq(p.store)}${p.where ? flag('where', JSON.stringify(p.where)) : ''}${p.fields ? flag('fields', p.fields.join(',')) : ''}${flag('limit', p.limit)}${flag('count', p.countOnly)}`);
+    case 'idb.get': return c(`idb get ${shq(p.store)} ${shq(JSON.stringify(p.key))}${Array.isArray(p.fields) && p.fields.length ? flag('fields', p.fields.join(',')) : ''}`);
+    case 'idb.put': return c(`idb put ${shq(p.store)} ${shq(JSON.stringify(p.row))}${flag('dry-run', p.dryRun)}`);
+    case 'idb.putMany': return c(`idb put-many ${shq(p.store)} ${shq(JSON.stringify(p.rows))}${flag('dry-run', p.dryRun)}`);
     case 'idb.patch': return c(`idb patch ${shq(p.store)} ${shq(JSON.stringify(p.key))} ${shq(JSON.stringify(p.patch))}`);
     case 'idb.delete': return c(`idb delete ${shq(p.store)} ${shq(JSON.stringify(p.key))}`);
     case 'idb.deleteMany': return c(`idb delete-many ${shq(p.store)} ${shq(JSON.stringify(p.keys))}`);
     case 'idb.clear': return c(`idb clear ${shq(p.store)}`);
     case 'idb.wait': return c(`idb wait ${shq(p.store)}${flag('count-gte', p.countGte)}${timeout}`);
-    case 'net.log': return c('net log');
+    case 'net.log': return c(`net log${flag('limit', p.limit)}${flag('url', p.urlContains)}${Array.isArray(p.fields) && p.fields.length ? flag('fields', p.fields.join(',')) : ''}${flag('failed', p.failed)}`);
     case 'net.clear': return c('net clear');
     case 'net.wait': return c(`net wait ${shq(p.urlPattern)}${timeout}${flag('grace', p.graceMs)}`);
-    case 'console.log': return c('console log');
+    case 'console.log': return c(`console log${flag('limit', p.limit)}${flag('level', p.level)}${flag('contains', p.contains)}${Array.isArray(p.fields) && p.fields.length ? flag('fields', p.fields.join(',')) : ''}`);
     case 'console.clear': return c('console clear');
     case 'console.wait': return c(`console wait ${shq(p.substr)}${timeout}${flag('grace', p.graceMs)}`);
     case 'page.reload': return c('page reload');
@@ -1841,9 +1850,16 @@ function renderSparkline() {
   svg.innerHTML = bars + `<polyline points="${points}" fill="none" stroke="var(--accent-danger)" stroke-width="1"/>`;
 }
 
+let lastRadarEmpty = false;
 function renderRadar() {
   // Motion tracker: recent events (any kind) fade outward as blips, reusing
   // the exact kind->color mapping the Timeline dots use (KIND_COLOR_VAR).
+  const g = el('hudRadarBlips');
+  if (!g) return;
+  if (currentSessionStatus !== 'active') {
+    if (!lastRadarEmpty) { g.innerHTML = ''; lastRadarEmpty = true; }
+    return;
+  }
   const now = Date.now();
   const windowMs = 15000;
   const items = [
@@ -1856,7 +1872,8 @@ function renderRadar() {
   ].filter((i) => i.at && (now - new Date(i.at).getTime()) < windowMs && (now - new Date(i.at).getTime()) >= 0)
    .sort((a, b) => a.at.localeCompare(b.at))
    .slice(-15);
-  const g = el('hudRadarBlips');
+  if (!items.length && lastRadarEmpty) return;
+  lastRadarEmpty = items.length === 0;
   g.innerHTML = items.map((item, i) => {
     const age = now - new Date(item.at).getTime();
     const opacity = Math.max(0.15, 1 - age / windowMs);
@@ -1902,7 +1919,17 @@ function populateActionTypeFilter(actions) {
 // and rebuilding the whole (potentially large) actions table every 500ms,
 // which was the main cause of the table being unclickable during an active
 // session (a row could be a brand-new DOM node again mid-click).
+function pruneStalePendingActions() {
+  const cutoff = Date.now() - 60000;
+  let removed = false;
+  for (const [key, p] of pendingActions) {
+    const t = Date.parse(p.startedAt);
+    if (!Number.isFinite(t) || t < cutoff) { pendingActions.delete(key); removed = true; }
+  }
+  return removed;
+}
 function tickPendingRows() {
+  if (pruneStalePendingActions() && !actionsPaused) { renderActions(lastActions); return; }
   const body = document.querySelector('#actionsTable tbody');
   if (!body) return;
   for (const tr of body.querySelectorAll('tr.pending-row')) {
@@ -1956,25 +1983,71 @@ const expandedActionIds = new Set();
 // long poll, not just the reader's).
 const expandedGroupIds = new Set();
 
+function correlatedEvidenceForAction(a) {
+  const startMs = Date.parse(a?.started_at);
+  if (!Number.isFinite(startMs)) return { console: [], net: [] };
+  const endMs = startMs + Math.max(0, Number(a.duration_ms) || 0);
+  const winStart = startMs - 500;
+  const winEnd = endMs + 2000;
+  const agent = a.agent_name || null;
+  const inWindow = (iso, rowAgent) => {
+    const t = Date.parse(iso);
+    if (!Number.isFinite(t) || t < winStart || t > winEnd) return false;
+    if (agent && rowAgent && rowAgent !== agent) return false;
+    return true;
+  };
+  const consoleHits = lastConsoleEntries
+    .filter((c) => inWindow(c.occurred_at, c.agent_name))
+    .sort((x, y) => Number(isErrLevel(y.level)) - Number(isErrLevel(x.level)) || Date.parse(x.occurred_at) - Date.parse(y.occurred_at))
+    .slice(0, 6);
+  const netHits = lastNetEntries
+    .filter((n) => inWindow(n.occurred_at, n.agent_name))
+    .sort((x, y) => {
+      const xe = x.error || (x.status != null && x.status >= 400) ? 1 : 0;
+      const ye = y.error || (y.status != null && y.status >= 400) ? 1 : 0;
+      return ye - xe || Date.parse(x.occurred_at) - Date.parse(y.occurred_at);
+    })
+    .slice(0, 6);
+  return { console: consoleHits, net: netHits };
+}
+
+function correlatedEvidenceHtml(a) {
+  const ev = correlatedEvidenceForAction(a);
+  if (!ev.console.length && !ev.net.length) return '';
+  const items = [];
+  for (const c of ev.console) {
+    const cls = isErrLevel(c.level) ? 'row-fail' : 'muted';
+    items.push(`<div class="${cls}">[console:${esc(c.level)}] ${fmtTime(c.occurred_at)} &mdash; ${esc(clip(c.message, 180))}</div>`);
+  }
+  for (const n of ev.net) {
+    const isErr = Boolean(n.error || (n.status != null && n.status >= 400));
+    const cls = isErr ? 'row-fail' : 'muted';
+    const st = n.error ? `ERR ${n.error}` : (n.status ?? '?');
+    items.push(`<div class="${cls}">[net:${esc(n.method)} ${esc(st)}] ${fmtTime(n.occurred_at)} &mdash; ${esc(clip(n.url || '', 160))}${n.duration_ms != null ? ` (${n.duration_ms}ms)` : ''}</div>`);
+  }
+  return `<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-hud);"><strong>correlated page evidence (${ev.console.length} console, ${ev.net.length} net)</strong><div style="font-size:11px;margin-top:3px;display:flex;flex-direction:column;gap:2px;">${items.join('')}</div></div>`;
+}
+
 async function actionDetailHtml(a) {
-  const cached = renderedDetailHtmlCache.get(a.id);
-  if (cached !== undefined) return cached;
-  // Server strips the 3 known-heavy result shapes (dom.screenshot
-  // dataUrl / idb.snapshot stores / net.log entries) from the list
-  // response - fetch the one untouched row lazily, only on expand,
-  // instead of every row paying for its full payload on every refresh.
-  let full = a;
-  if (a.result?.redacted) full = actionDetailCache.get(a.id) ?? await api('GET', `/sessions/${currentSessionId}/actions/${a.id}`).then((r) => { lruSet(actionDetailCache, a.id, r); return r; });
-  const isSafeScreenshotUrl = typeof full.result?.dataUrl === 'string' && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(full.result.dataUrl);
-  const resultHtml = (full.type === 'dom.screenshot' && full.ok && isSafeScreenshotUrl)
-    ? `<img src="${esc(full.result.dataUrl)}" alt="screenshot" style="max-width:480px;border:1px solid var(--border-hud);border-radius:4px;display:block;margin-top:4px;"><div class="muted">${esc(full.result.width)}x${esc(full.result.height)}</div>`
-    : `<pre>${esc(full.ok ? JSON.stringify(full.result, null, 2) : full.error)}</pre>`;
-  const btn = (act, label) => `<button type="button" data-act="${act}" data-id="${a.id}">${label}</button>`;
-  const isCrvAction = /^(dom\.(click|clickWait|fill|drag)|idb\.(put|putMany|patch|delete|deleteMany|clear)|eval)$/.test(full.type);
-  const toolbar = `<div class="detail-actions">${actionToCli(full) ? btn('copy-cli', 'Copy CLI') : ''}${isCrvAction ? btn('copy-crv', 'Copy as crv run') : ''}${btn('copy-params', 'Copy params')}${full.type === 'dom.screenshot' ? '' : btn('copy-result', full.ok ? 'Copy result' : 'Copy error')}${full.ok ? '' : btn('explain', 'Explain failure (Ask AI)') + '<span class="act-explain-status"></span>'}</div>`;
-  const html = `${toolbar}<strong>params</strong><pre>${esc(JSON.stringify(full.params, null, 2))}</pre><strong>${full.ok ? 'result' : 'error'}</strong>${resultHtml}`;
-  lruSet(renderedDetailHtmlCache, a.id, html);
-  return html;
+  let baseHtml = renderedDetailHtmlCache.get(a.id);
+  if (baseHtml === undefined) {
+    // Server strips the 3 known-heavy result shapes (dom.screenshot
+    // dataUrl / idb.snapshot stores / net.log entries) from the list
+    // response - fetch the one untouched row lazily, only on expand,
+    // instead of every row paying for its full payload on every refresh.
+    let full = a;
+    if (a.result?.redacted) full = actionDetailCache.get(a.id) ?? await api('GET', `/sessions/${currentSessionId}/actions/${a.id}`).then((r) => { lruSet(actionDetailCache, a.id, r); return r; });
+    const isSafeScreenshotUrl = typeof full.result?.dataUrl === 'string' && /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(full.result.dataUrl);
+    const resultHtml = (full.type === 'dom.screenshot' && full.ok && isSafeScreenshotUrl)
+      ? `<img src="${esc(full.result.dataUrl)}" alt="screenshot" style="max-width:480px;border:1px solid var(--border-hud);border-radius:4px;display:block;margin-top:4px;"><div class="muted">${esc(full.result.width)}x${esc(full.result.height)}</div>`
+      : `<pre>${esc(full.ok ? JSON.stringify(full.result, null, 2) : full.error)}</pre>`;
+    const btn = (act, label) => `<button type="button" data-act="${act}" data-id="${a.id}">${label}</button>`;
+    const isCrvAction = /^(dom\.(click|clickWait|fill|drag)|idb\.(put|putMany|patch|delete|deleteMany|clear)|eval)$/.test(full.type);
+    const toolbar = `<div class="detail-actions">${actionToCli(full) ? btn('copy-cli', 'Copy CLI') : ''}${isCrvAction ? btn('copy-crv', 'Copy as crv run') : ''}${btn('copy-params', 'Copy params')}${full.type === 'dom.screenshot' ? '' : btn('copy-result', full.ok ? 'Copy result' : 'Copy error')}${full.ok ? '' : btn('explain', 'Explain failure (Ask AI)') + '<span class="act-explain-status"></span>'}</div>`;
+    baseHtml = `${toolbar}<strong>params</strong><pre>${esc(JSON.stringify(full.params, null, 2))}</pre><strong>${full.ok ? 'result' : 'error'}</strong>${resultHtml}`;
+    lruSet(renderedDetailHtmlCache, a.id, baseHtml);
+  }
+  return baseHtml + correlatedEvidenceHtml(a);
 }
 
 // A rebuild destroys and recreates every detail-row's <pre> from scratch,
@@ -2008,10 +2081,11 @@ function restoreDetailScrollTop(tr, scrollTops, actionId) {
 // silently merged into one.
 function groupConsecutiveActions(list) {
   const groups = [];
+  const paramsKey = list.map((a) => JSON.stringify(a.params));
   let i = 0;
   while (i < list.length) {
     let j = i + 1;
-    while (j < list.length && list[j].type === list[i].type && JSON.stringify(list[j].params) === JSON.stringify(list[i].params)) j += 1;
+    while (j < list.length && list[j].type === list[i].type && paramsKey[j] === paramsKey[i]) j += 1;
     groups.push(list.slice(i, j));
     i = j;
   }
@@ -2109,8 +2183,9 @@ function whyCellHtml(a) {
 // rendered, and a full rebuild would tear down anything the viewer just expanded.
 function paintWhyCells() {
   if (!showWhy) return;
+  const byId = new Map(lastActions.map((a) => [a.id, a]));
   for (const td of document.querySelectorAll('#actionsTable td[data-why-for]')) {
-    const a = actionById(Number(td.dataset.whyFor));
+    const a = byId.get(Number(td.dataset.whyFor));
     const html = a ? whyCellHtml(a) : '';
     if (td.innerHTML !== html) td.innerHTML = html;
   }
@@ -2814,6 +2889,37 @@ function renderSnapshots(snapshots) {
   }
 }
 
+function diffToExpectClient(summary, diff) {
+  const terms = [];
+  const assertChecks = [];
+  for (const [store, s] of Object.entries(summary ?? {})) {
+    if (!s || (!s.added && !s.removed && !s.changed)) {
+      terms.push(`${store}:same`);
+      continue;
+    }
+    const clauses = [];
+    if (s.added) clauses.push(`+${s.added}`);
+    if (s.removed) clauses.push(`-${s.removed}`);
+    if (s.changed) clauses.push(`~${s.changed}`);
+    terms.push(`${store}:${clauses.join('')}`);
+    const addedRows = diff?.[store]?.added;
+    if (Array.isArray(addedRows) && addedRows.length > 0 && addedRows[0] && typeof addedRows[0] === 'object') {
+      const sample = addedRows[0];
+      const kp = diff[store].keyPath;
+      if (typeof kp === 'string' && !kp.includes('.') && sample[kp] !== undefined) {
+        assertChecks.push({ store, where: { [kp]: sample[kp] }, count: 1 });
+      } else if (Array.isArray(kp) && kp.every((k) => typeof k === 'string' && !k.includes('.') && sample[k] !== undefined)) {
+        assertChecks.push({ store, where: Object.fromEntries(kp.map((k) => [k, sample[k]])), count: 1 });
+      } else if (!kp && sample.id !== undefined) {
+        assertChecks.push({ store, where: { id: sample.id }, count: 1 });
+      } else {
+        assertChecks.push({ store, countGte: addedRows.length });
+      }
+    }
+  }
+  return { expect: terms.join(','), assertChecks };
+}
+
 function renderDiffs(diffs) {
   lastDiffs = diffs;
   el('diffsEmpty').hidden = diffs.length > 0;
@@ -2830,7 +2936,28 @@ function renderDiffs(diffs) {
       const existing = tr.nextElementSibling;
       if (existing && existing.classList.contains('detail-row')) { existing.remove(); return; }
       const full = await api('GET', `/state/diffs/${d.id}`);
-      toggleRow(tr, `<pre>${esc(JSON.stringify(full.diff, null, 2))}</pre>`);
+      const gen = diffToExpectClient(d.summary, full.diff);
+      const toolbar = `<div class="detail-actions">`
+        + (gen.expect ? `<button type="button" class="diffCopyExpectBtn">Copy --expect</button>` : '')
+        + (gen.assertChecks.length ? `<button type="button" class="diffCopyAssertBtn">Copy session assert</button>` : '')
+        + `<button type="button" class="diffCopyJsonBtn">Copy diff JSON</button></div>`;
+      toggleRow(tr, `${toolbar}<pre>${esc(JSON.stringify(full.diff, null, 2))}</pre>`);
+      const detail = tr.nextElementSibling;
+      if (detail) {
+        detail.querySelector('.diffCopyExpectBtn')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          copyText(`--expect '${gen.expect.replace(/'/g, "'\\''")}'`, '--expect flag');
+        });
+        detail.querySelector('.diffCopyAssertBtn')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const cmd = `${CLI_PREFIX} session assert --checks '${JSON.stringify(gen.assertChecks).replace(/'/g, "'\\''")}'`;
+          copyText(cmd, 'session assert command');
+        });
+        detail.querySelector('.diffCopyJsonBtn')?.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          copyText(JSON.stringify(full.diff, null, 2), 'diff JSON');
+        });
+      }
     });
     body.appendChild(tr);
   }
@@ -2991,32 +3118,66 @@ async function runMacro(macroId, extraBody) {
   }
 }
 
+function suggestedAltForSelector(selector) {
+  if (!selector || !lastAnalyticsData?.selectorFriction) return null;
+  const hit = lastAnalyticsData.selectorFriction.find((f) => f.selector === selector && f.recovery?.kind === 'alt-selector' && f.recovery.selector && f.recovery.selector !== selector);
+  return hit ? hit.recovery.selector : null;
+}
+
 function renderMacroStepInspector(m) {
   const list = document.createElement('ul');
   list.className = 'macro-steps-list';
   m.steps.forEach((step, i) => {
     const li = document.createElement('li');
-    li.innerHTML = `<span class="step-index">${i + 1}</span> <span class="step-type" style="color:${actionTypeAccentColor(step.type)}">${esc(step.type)}</span>
+    const sel = typeof step.params?.selector === 'string' && step.params.selector.trim() ? step.params.selector : null;
+    const alt = sel ? suggestedAltForSelector(sel) : null;
+    li.innerHTML = `<span class="step-index">${i + 1}</span> <span class="step-type" style="color:${actionTypeAccentColor(step.type)}">${esc(step.type)}${sel ? ` <code class="muted" style="font-size:11px;" title="${esc(sel)}">${esc(clip(sel, 36))}</code>` : ''}</span>
+      ${alt ? `<button class="stepHealBtn" title="Swap selector to proven recovery: ${esc(alt)}">Swap &rarr; ${esc(clip(alt, 22))}</button>` : ''}
+      ${sel ? `<button class="stepPickBtn" title="Click an element in the browser to replace this step's selector">Pick selector</button>` : ''}
       <button class="stepUpBtn" ${i === 0 ? 'disabled' : ''}>&uarr;</button>
       <button class="stepDownBtn" ${i === m.steps.length - 1 ? 'disabled' : ''}>&darr;</button>
       <button class="stepRemoveBtn">Remove</button>
       <button class="stepRunFromBtn">Run from here</button>`;
+    const saveSteps = async (steps) => {
+      await api('PUT', `/macros/${m.id}/steps`, { steps });
+      await refreshMacros({ force: true });
+    };
+    li.querySelector('.stepHealBtn')?.addEventListener('click', async () => {
+      const steps = m.steps.map((s, idx) => idx === i ? { ...s, params: { ...(s.params ?? {}), selector: alt } } : s);
+      await saveSteps(steps);
+      toast(`healed step ${i + 1} selector -> ${alt}`);
+    });
+    li.querySelector('.stepPickBtn')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Click in browser...';
+      try {
+        const picked = await api('POST', '/command', { type: 'dom.pick', params: { timeoutMs: 30000 } });
+        const nextSel = picked?.result?.selector || picked?.selector;
+        if (!nextSel) { toast('no selector picked'); return; }
+        const steps = m.steps.map((s, idx) => idx === i ? { ...s, params: { ...(s.params ?? {}), selector: nextSel } } : s);
+        await saveSteps(steps);
+        toast(`updated step ${i + 1} selector -> ${nextSel}`);
+      } catch (err) {
+        toast('pick selector failed: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Pick selector';
+      }
+    });
     li.querySelector('.stepUpBtn').addEventListener('click', async () => {
       const steps = [...m.steps];
       [steps[i - 1], steps[i]] = [steps[i], steps[i - 1]];
-      await api('PUT', `/macros/${m.id}/steps`, { steps });
-      await refreshMacros();
+      await saveSteps(steps);
     });
     li.querySelector('.stepDownBtn').addEventListener('click', async () => {
       const steps = [...m.steps];
       [steps[i + 1], steps[i]] = [steps[i], steps[i + 1]];
-      await api('PUT', `/macros/${m.id}/steps`, { steps });
-      await refreshMacros();
+      await saveSteps(steps);
     });
     li.querySelector('.stepRemoveBtn').addEventListener('click', async () => {
       const steps = m.steps.filter((_, idx) => idx !== i);
-      await api('PUT', `/macros/${m.id}/steps`, { steps });
-      await refreshMacros();
+      await saveSteps(steps);
     });
     li.querySelector('.stepRunFromBtn').addEventListener('click', async () => {
       if (!currentSessionId) { alert('no active session to run against'); return; }
@@ -3747,9 +3908,10 @@ function renderCausality() {
   const recordedBlock = el('causalityRecordedBlock');
   recordedBlock.hidden = recorded.length === 0;
   if (recorded.length) {
+    const actionMap = new Map(lastActions.map((a) => [a.id, a]));
     el('causalityRecordedList').innerHTML = recorded.map((e) => {
-      const from = lastActions.find((a) => a.id === e.from);
-      const to = lastActions.find((a) => a.id === e.to);
+      const from = actionMap.get(e.from);
+      const to = actionMap.get(e.to);
       const fromLabel = from ? `#${from.id} ${from.type}` : `#${e.from}`;
       const toLabel = to ? `#${to.id} ${to.type}` : `#${e.to}`;
       return `<li class="repair-edge-recorded" data-reveal="${e.to}">${esc(fromLabel)} &rarr; ${esc(toLabel)} <code>${esc(e.kind)}</code></li>`;
@@ -3982,7 +4144,8 @@ let lastDetailSessionId = null;
 
 async function refreshSessionDetail() {
   if (!currentSessionId) return;
-  const isSwitch = currentSessionId !== lastDetailSessionId;
+  const sid = currentSessionId;
+  const isSwitch = sid !== lastDetailSessionId;
   if (isSwitch) {
     actionDetailCache = new Map();
     renderedDetailHtmlCache = new Map();
@@ -3995,17 +4158,21 @@ async function refreshSessionDetail() {
     lastActionsFp = lastSnapshotsFp = lastDiffsFp = lastConsoleFp = lastNetFp = lastQaFp = lastVerityFp = null;
     resetViz();
     document.querySelectorAll('[data-why-status]').forEach((s) => { s.textContent = ''; });
-    lastDetailSessionId = currentSessionId;
+    lastDetailSessionId = sid;
   }
   await refreshSessionMeta();
+  if (currentSessionId !== sid) return;
+  document.body.classList.toggle('session-idle', currentSessionStatus !== 'active');
   // Ended sessions are immutable - past the first load, nothing under them
   // can change, so skip the other 7 fetches entirely instead of just
   // re-rendering identical data every 3s (see currentSessionStatus above).
   if (!isSwitch && currentSessionStatus === 'ended') return;
   const changed = await Promise.all([refreshActions(), refreshSnapshots(), refreshDiffs(), refreshConsole(), refreshNet(), refreshQA(), refreshVerityRuns(), refreshTokenReport()]);
+  if (currentSessionId !== sid) return;
   // Derived from the same rows, so it must run after their fingerprints settle - and a failure
   // here (an older relay with no /viz) must never take the rest of the detail view down with it.
   await refreshViz().catch(() => false);
+  if (currentSessionId !== sid) return;
   if (isSwitch || changed.some(Boolean)) renderTimeline();
   if (!isSwitch) triggerSweep(changed);
 }
@@ -4164,16 +4331,23 @@ function frictionUndoToast(text, undo) {
 }
 
 let frictionRenderSeq = 0;
+let lastFrictionSubSig = null;
 async function renderFrictionDetail(a, { force = false } = {}) {
   const box = el('frictionDetail');
   if (!box) return;
-  renderFrictionLive();
-  renderFrictionNotices();
-  renderFrictionRegressions();
-  renderFrictionTrends();
-  renderFrictionCheck();
-  renderFrictionReview();
-  renderFrictionSnoozes();
+  const collapsed = typeof panelIsCollapsed === 'function' && panelIsCollapsed('selectorsSection');
+  const subSig = JSON.stringify([a.totals?.actions, a.selectorFriction?.length, a.relapsedFriction?.length, a.resolvedFriction?.length, el('frictionSort')?.value || 'cost', (el('frictionFilter')?.value || '').trim()]);
+  if (!force && collapsed) return;
+  if (force || subSig !== lastFrictionSubSig) {
+    lastFrictionSubSig = subSig;
+    renderFrictionLive();
+    renderFrictionNotices();
+    renderFrictionRegressions();
+    renderFrictionTrends();
+    renderFrictionCheck();
+    renderFrictionReview();
+    renderFrictionSnoozes();
+  }
   if (!force && frictionFormOpen()) return;
   const seq = (frictionRenderSeq += 1);
   const q = new URLSearchParams({ sort: el('frictionSort')?.value || 'cost', limit: '30' });
@@ -4490,11 +4664,11 @@ function renderDurationChart(a) {
   el('durationChartEmpty').hidden = true;
   const maxVal = Math.max(1, ...rows.map((r) => r.max));
   container.innerHTML = rows.map((r) => {
-    const pMax = 100, pP95 = Math.min(100, (r.p95 / maxVal) * 100), pP50 = Math.min(100, (r.p50 / maxVal) * 100);
+    const pMax = Math.min(100, (r.max / maxVal) * 100), pP95 = Math.min(100, (r.p95 / maxVal) * 100), pP50 = Math.min(100, (r.p50 / maxVal) * 100);
     return `<div class="duration-bar-row">
       <div class="duration-bar-label" title="${esc(r.type)}">${esc(r.type)}</div>
       <div class="duration-bar-track" title="${esc(r.type)}: p50 ${fmtDuration(r.p50)}, p95 ${fmtDuration(r.p95)}, max ${fmtDuration(r.max)} (n=${r.count})">
-        <div class="duration-bar-max" style="width:${pMax}%"></div>
+        <div class="duration-bar-max" style="width:${pMax.toFixed(1)}%"></div>
         <div class="duration-bar-p95" style="width:${pP95.toFixed(1)}%"></div>
         <div class="duration-bar-p50" style="width:${pP50.toFixed(1)}%"></div>
       </div>
@@ -4538,10 +4712,20 @@ function renderMacroHealth(a) {
 // Round-2's per-session Waste panel (session-viz.mjs's buildWaste) made visible across every
 // session at once, same ranked-bar look as Duration above - GET /analytics's own wasteBySession
 // (relay.mjs's computeAnalytics), not a separate fetch.
-function openSessionById(sid) {
-  el('sessionPicker').value = String(sid);
+async function openSessionById(sid, actionId = null) {
+  const picker = el('sessionPicker');
+  if (![...picker.options].some((o) => o.value === String(sid))) {
+    if (el('tagFilter').value.trim()) {
+      el('tagFilter').value = '';
+      await refreshSessionPicker();
+    }
+  }
+  picker.value = String(sid);
   currentSessionId = sid;
-  refreshSessionDetail();
+  await refreshSessionDetail();
+  if (actionId != null && Number.isFinite(Number(actionId))) {
+    jumpToAction(Number(actionId));
+  }
 }
 function renderWasteBySession(a) {
   const container = el('wasteBySessionContainer');
@@ -4658,7 +4842,7 @@ function renderRepairLedger() {
 }
 el('repairLedgerTable').addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-session-id]');
-  if (tr) openSessionById(Number(tr.dataset.sessionId));
+  if (tr) openSessionById(Number(tr.dataset.sessionId), tr.dataset.actionId ? Number(tr.dataset.actionId) : null);
 });
 
 // ---------- Self-repair causal diff (two sessions, on demand) ----------
@@ -4779,7 +4963,7 @@ function renderHostTiles() {
     tile('reclaimable', 'reclaimable dirs', m.reclaimable, String, `owner dead or too old. ${hostMB(h.staleBytes)} would be freed. warn >= ${t.reclaimable.warn}, critical >= ${t.reclaimable.crit}`),
     tile('browsers', 'live browsers', m.browsers, String, `web-scout headless browsers running now. warn >= ${t.browsers.warn}, critical >= ${t.browsers.crit}`),
     tile('orphans', 'orphan browsers', m.orphans, String, `parent or owner dead. warn >= ${t.orphans.warn}, critical >= ${t.orphans.crit}`),
-    tile('freeGb', `free disk${h.root ? ` (${h.root.slice(0, 2)})` : ''}`, m.freeGb, (v) => `${v} GB`, `warn < ${t.freeGb.warn} GB, critical < ${t.freeGb.crit} GB. scan at ${h.at}`),
+    tile('freeGb', `free disk${h.root ? ` (${/^[A-Za-z]:/.test(h.root) ? h.root.slice(0, 2) : (h.root.split('/').filter(Boolean)[0] ? '/' + h.root.split('/').filter(Boolean)[0] : '/')})` : ''}`, m.freeGb, (v) => `${v} GB`, `warn < ${t.freeGb.warn} GB, critical < ${t.freeGb.crit} GB. scan at ${h.at}`),
   ].join('');
   el('hostKillAllBtn').disabled = !h.orphanBrowsers.length;
 }
@@ -5072,12 +5256,14 @@ async function refreshAll({ fromPoll = false } = {}) {
   try {
     await refreshHealth();
     await refreshSessionPicker();
-    await refreshSessionDetail();
-    await refreshMacros();
-    await refreshFriction();
-    await refreshRepairStatus();
-    await refreshRepairActivity();
-    await refreshHost();
+    await Promise.allSettled([
+      refreshSessionDetail(),
+      refreshMacros(),
+      refreshFriction(),
+      refreshRepairStatus(),
+      refreshRepairActivity(),
+      refreshHost(),
+    ]);
     syncBannerStack();
   } catch (err) {
     document.body.classList.add('relay-down');
@@ -5145,12 +5331,15 @@ function connectEvents() {
     const refresh = KIND_REFRESH[data.kind];
     if (!refresh) return;
     if (data.kind === 'action' && data.sessionId === currentSessionId) {
-      for (const [key, p] of pendingActions) if (p.sessionId === currentSessionId) pendingActions.delete(key);
+      for (const [key, p] of pendingActions) {
+        if (p.sessionId === currentSessionId && (!data.agentName || p.agentName === data.agentName)) pendingActions.delete(key);
+      }
     }
     if (data.sessionId === null || data.sessionId === currentSessionId) Promise.resolve(refresh()).catch(() => {});
   });
   window.addEventListener('pagehide', () => { try { es.close(); } catch { /* ignore */ } }, { once: true });
 }
+window.addEventListener('pageshow', (e) => { if (e.persisted) { connectEvents(); refreshAll(); } });
 
 el('sessionPicker').addEventListener('change', (e) => { currentSessionId = Number(e.target.value); refreshSessionDetail(); });
 el('tagFilter').addEventListener('input', debounce(() => refreshSessionPicker(), 180));
@@ -5206,9 +5395,17 @@ el('actionsTable').addEventListener('click', async (e) => {
     btn.disabled = true;
     if (status) status.innerHTML = '<span class="spinner"></span>asking...';
     try {
-      // The relay already feeds the whole session (params included) to the AI,
-      // so only the action id + error need to travel - no duplicated payload.
-      await api('POST', '/ask', { session_id: currentSessionId, question: `Why did action #${a.id} (${a.type}) fail with: ${clip(a.error, 500)} ? What should I try next?` });
+      // Pass focusActionId so the relay centers the prompt window on #a.id even in long sessions,
+      // and include any time-correlated console/network errors from the same window.
+      const ev = correlatedEvidenceForAction(a);
+      const errConsole = ev.console.filter((c) => isErrLevel(c.level)).slice(0, 2).map((c) => `console ${c.level}: ${clip(c.message, 120)}`);
+      const errNet = ev.net.filter((n) => n.error || (n.status != null && n.status >= 400)).slice(0, 2).map((n) => `${n.method} ${n.url} -> ${n.error || n.status}`);
+      const evidenceNote = (errConsole.length || errNet.length) ? ` Correlated page errors: ${[...errConsole, ...errNet].join('; ')}.` : '';
+      await api('POST', '/ask', {
+        session_id: currentSessionId,
+        focusActionId: a.id,
+        question: `Why did action #${a.id} (${a.type}) fail with: ${clip(a.error, 500)} ?${evidenceNote} What should I try next?`,
+      });
       if (status) status.textContent = 'answered - see Q&A below';
       await refreshQA();
       goToPanel('qaSection', { updateHash: false });
@@ -5286,13 +5483,13 @@ async function runGlobalSearch() {
     const { count, matches } = await api('GET', `/search?q=${encodeURIComponent(q)}`);
     if (!count) { resultsEl.innerHTML = '<div class="empty">No matches across any session.</div>'; return; }
     resultsEl.innerHTML = matches.map((m) => `
-      <div class="search-hit" data-session-id="${m.sessionId}">
-        <div><strong>#${m.sessionId}</strong> [${esc(m.sessionStatus)}] ${esc(m.sessionGoal)} &mdash; <span class="badge ${m.ok ? 'badge-ok' : 'badge-fail'}">${esc(m.type)}</span></div>
+      <div class="search-hit" data-session-id="${m.sessionId}" data-action-id="${m.actionId ?? ''}">
+        <div><strong>#${m.sessionId}</strong> [${esc(m.sessionStatus)}] ${esc(m.sessionGoal)} &mdash; <span class="badge ${m.ok ? 'badge-ok' : 'badge-fail'}">${esc(m.type)}</span>${m.actionId ? ` <span class="muted">#${m.actionId}</span>` : ''}</div>
         <div class="muted">${esc(m.snippet)}</div>
       </div>`).join('') + `<div class="muted" style="margin-top:6px;">${count} match(es)${count >= 200 ? ' (capped at 200)' : ''}</div>`;
     resultsEl.querySelectorAll('.search-hit').forEach((hitEl) => {
       hitEl.addEventListener('click', () => {
-        openSessionById(Number(hitEl.dataset.sessionId));
+        openSessionById(Number(hitEl.dataset.sessionId), hitEl.dataset.actionId ? Number(hitEl.dataset.actionId) : null);
         resultsEl.hidden = true;
       });
     });
@@ -5430,13 +5627,7 @@ el('recordMacroBtn').addEventListener('click', async () => {
 el('exportReportBtn').addEventListener('click', async () => {
   if (!currentSessionId) return;
   const { content } = await api('GET', `/sessions/${currentSessionId}/report?format=md`);
-  const blob = new Blob([content], { type: 'text/markdown' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `web-scout-session-${currentSessionId}.md`;
-  a.click();
-  URL.revokeObjectURL(url);
+  downloadFile(`web-scout-session-${currentSessionId}.md`, content, 'text/markdown');
 });
 
 el('askQuestion').addEventListener('input', () => {
@@ -5663,7 +5854,21 @@ function panelTickSig(id, sig) {
   return panelTick(id, changed);
 }
 function panelTickAnalytics(a) {
-  const slices = { allSessionsHero: [a.totals, a.failureRateByType], heatmapSection: a.heatmap, selectorsSection: a.selectorFriction, burnSection: a.sessionTokenTotals, durationSection: a.durationByType, wasteBySessionSection: a.wasteBySession, punchcardSection: a.activityPunchcard };
+  const slices = {
+    allSessionsHero: [a.totals, a.failureRateByType],
+    heatmapSection: a.heatmap,
+    selectorsSection: a.selectorFriction,
+    burnSection: a.sessionTokenTotals,
+    repairCostSection: (a.sessionTokenTotals || []).filter((s) => (s.tags || []).includes('self-repair')),
+    durationSection: a.durationByType,
+    wasteBySessionSection: a.wasteBySession,
+    verityStillFailingSection: a.verityLabelsStillFailing,
+    goldenDiffsStillFailingSection: a.goldenDiffsStillFailing,
+    browserHealthSection: a.browserHealth,
+    netUrlsSection: a.topFailedNetUrls,
+    consoleMessagesSection: a.topFailedConsoleMessages,
+    punchcardSection: a.activityPunchcard,
+  };
   for (const [id, slice] of Object.entries(slices)) panelTickSig(id, JSON.stringify(slice ?? null));
 }
 
@@ -6216,7 +6421,7 @@ refreshSavings();
 setInterval(() => { if (!document.hidden) refreshSavings(); }, 30000);
 connectEvents();
 restartPolling();
-setInterval(() => { if (!document.hidden) renderRadar(); }, 2000);
+setInterval(() => { if (!document.hidden && currentSessionStatus === 'active') renderRadar(); }, 2000);
 
 // ---------- Settings dialog wiring ----------
 

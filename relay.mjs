@@ -50,7 +50,7 @@ import { parseExpect, buildVerifyReport, sampleStoreDiff } from './crv-verify.mj
 import { buildSessionViz, buildWaste, diffCausality } from './session-viz.mjs';
 import { discoverTranscripts, readTranscriptFile, importIntents } from './intent-import.mjs';
 import { exportTrace, writeTrace } from './trace.mjs';
-import { autoCalibrateIfMissing } from './transcript-tokens.mjs';
+import { autoCalibrateIfMissingAsync } from './transcript-tokens.mjs';
 import * as repairApi from './self-repair.mjs';
 import { readBrowserLedger, summarizeBrowserLedger } from './browser-reaper.mjs';
 import * as hostHealth from './host-health.mjs';
@@ -403,6 +403,45 @@ function encodeCloseFrame() {
   return Buffer.from([0x88, 0x00]);
 }
 
+function peekWsFrameSize(chunks, bufferedBytes) {
+  if (bufferedBytes < 2) return null;
+  let b1 = 0;
+  let seen = 0;
+  for (const c of chunks) {
+    if (seen + c.length > 1) { b1 = c[1 - seen]; break; }
+    seen += c.length;
+  }
+  const masked = (b1 & 0x80) !== 0;
+  if (!masked) return 2; // let decodeFrame reject unmasked frame immediately
+  let len = b1 & 0x7f;
+  let headerLen = 2;
+  if (len === 126) {
+    if (bufferedBytes < 4) return null;
+    headerLen = 4;
+  } else if (len === 127) {
+    if (bufferedBytes < 10) return null;
+    headerLen = 10;
+  }
+  if (headerLen > 2) {
+    const hdr = Buffer.allocUnsafe(headerLen);
+    let off = 0;
+    for (const c of chunks) {
+      const take = Math.min(c.length, headerLen - off);
+      c.copy(hdr, off, 0, take);
+      off += take;
+      if (off >= headerLen) break;
+    }
+    if (headerLen === 4) {
+      len = hdr.readUInt16BE(2);
+    } else {
+      const bigLen = hdr.readBigUInt64BE(2);
+      if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) return headerLen; // let decodeFrame reject oversize frame
+      len = Number(bigLen);
+    }
+  }
+  return headerLen + 4 + len;
+}
+
 function decodeFrame(buf) {
   if (buf.length < 2) return null;
   const b0 = buf[0];
@@ -591,9 +630,15 @@ function pathValue(row, keyPath) {
   return cur;
 }
 
-function keyOf(row, keyPath) {
-  if (Array.isArray(keyPath)) return JSON.stringify(keyPath.map((k) => pathValue(row, k)));
-  return JSON.stringify(pathValue(row, keyPath));
+function keyOf(row, keyPath, fallbackIdx) {
+  if (Array.isArray(keyPath)) {
+    const vals = keyPath.map((k) => pathValue(row, k));
+    if (vals.every((v) => v !== undefined)) return JSON.stringify(vals);
+  } else if (typeof keyPath === 'string' && keyPath) {
+    const v = pathValue(row, keyPath);
+    if (v !== undefined) return JSON.stringify(v);
+  }
+  return `__nokey_${fallbackIdx}::${JSON.stringify(row)}`;
 }
 
 function computeDiff(beforeStores, afterStores) {
@@ -603,8 +648,8 @@ function computeDiff(beforeStores, afterStores) {
     const beforeEntry = beforeStores?.[name] ?? { keyPath: afterStores?.[name]?.keyPath ?? 'id', rows: [] };
     const afterEntry = afterStores?.[name] ?? { keyPath: beforeEntry.keyPath, rows: [] };
     const keyPath = afterEntry.keyPath ?? beforeEntry.keyPath ?? 'id';
-    const beforeMap = new Map(beforeEntry.rows.map((r) => [keyOf(r, keyPath), r]));
-    const afterMap = new Map(afterEntry.rows.map((r) => [keyOf(r, keyPath), r]));
+    const beforeMap = new Map(beforeEntry.rows.map((r, i) => [keyOf(r, keyPath, i), r]));
+    const afterMap = new Map(afterEntry.rows.map((r, i) => [keyOf(r, keyPath, i), r]));
     const added = [];
     const removed = [];
     const changed = [];
@@ -702,14 +747,13 @@ function maybeAutoCalibrate() {
   // scan (discoverTranscripts + readTranscripts over up to 40 files) is synchronous and must never
   // be what a caller's "session start" round trip is waiting on.
   setImmediate(() => {
-    try {
-      const outcome = autoCalibrateIfMissing();
+    autoCalibrateIfMissingAsync().then((outcome) => {
       autoCalibrateOutcome = outcome;
       if (outcome.written) log(`auto-calibrated from ${outcome.transcriptCount} transcript(s): ${outcome.kinds.join(', ')}`);
-    } catch (err) {
+    }).catch((err) => {
       autoCalibrateOutcome = { attempted: true, written: false, reason: err.message };
       log(`auto-calibrate skipped: ${err.message}`);
-    }
+    });
   });
 }
 
@@ -729,10 +773,15 @@ async function buildBriefing(agentName) {
     const nonEmpty = Object.entries(counts).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
     const shown = nonEmpty.slice(0, BRIEFING_MAX_STORES);
     const staleFiles = getStaleSourceFiles();
+    const sourceVersion = readSourceDbVersion();
+    const dbVersionDrift = sourceVersion === null
+      ? { checked: false }
+      : { checked: true, sourceVersion, liveVersion: version?.version ?? null, drift: version?.version !== sourceVersion };
     return {
       available: true,
       agent: agentName,
       db: { name: version?.name ?? null, version: version?.version ?? null },
+      dbVersionDrift,
       storeCount: (list?.stores ?? Object.keys(counts)).length,
       stores: Object.fromEntries(shown),
       ...(nonEmpty.length > shown.length ? { storesOmitted: nonEmpty.length - shown.length } : {}),
@@ -898,9 +947,28 @@ async function dispatchTracked(session, type, params, agentName, dispatchTimeout
 const MID_SESSION_NUDGE_REPEAT_EVERY = 8;
 const sessionNudgeState = new Map(); // sessionId -> last replayable count a nudge was sent at
 
-function maybeMidSessionNudge(sessionId, res) {
+async function dispatchWithRecovery(session, type, params, agentName, dispatchTimeoutMs, { autoRemediate = false, tryRecovery } = {}, res = null) {
   try {
-    const replayableCount = dbApi.listSessionActionMeta(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
+    return { outcome: await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!autoRemediate), ranParams: params };
+  } catch (err) {
+    if (MUTATING_TYPES.has(type) && err instanceof HttpError && err.status === 504) bumpMutationCounter(session.id);
+    const shouldTry = tryRecovery === true || (tryRecovery !== false && session.auto_recover);
+    const retry = shouldTry ? recoveryRetryFor(session.id, type, params, agentName, err) : null;
+    if (!retry) throw err;
+    const outcome = await dispatchTracked(session, type, retry.params, agentName, dispatchTimeoutMs, !!autoRemediate);
+    const noticeText = `"${params.selector}" (${type}) failed; ran "${retry.recovery.selector}" instead (it worked ${retry.recovery.worked} of ${retry.recovery.of} times after this failure)`.replace(/[^\x20-\x7e]/g, '?');
+    if (res) {
+      res.setHeader('x-webscout-recovered', noticeText);
+      notify(res, session.id, { kind: 'recovered', message: noticeText, next: [notices.whyCommand(friction.typeFamily(type), params.selector)] });
+    }
+    return { outcome, ranParams: retry.params };
+  }
+}
+
+function maybeMidSessionNudge(sessionId, res, meta) {
+  try {
+    const rows = meta ?? dbApi.listSessionActionMeta(sessionId);
+    const replayableCount = rows.filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
     if (replayableCount < 5) return;
     const lastNudgedAt = sessionNudgeState.get(sessionId) ?? 0;
     if (replayableCount - lastNudgedAt < (lastNudgedAt === 0 ? 5 : MID_SESSION_NUDGE_REPEAT_EVERY)) return;
@@ -1001,12 +1069,14 @@ function frictionOriginFor(agentName, type) {
 // persisted "already said" state and the operator's resolution. The pre-action header, the
 // failure's own error body, the macro runner and `friction explain` all read this object, so they
 // cannot disagree about a selector.
-function frictionFactsFor(sessionId, type, params, agentName, originOverride) {
+function frictionFactsFor(sessionId, type, params, agentName, originOverride, memo = null) {
   const origin = originOverride ?? frictionOriginFor(agentName, type);
   const target = friction.frictionTarget(type, params, origin);
   if (!target) return null;
   ensureFrictionSession(sessionId);
   const key = friction.frictionKeyFor(type, params, origin);
+  const memoKey = memo ? `${sessionId}::${key}::${type}` : null;
+  if (memo && memo.has(memoKey)) return memo.get(memoKey);
   const resolutions = new Map();
   const resolution = dbApi.getFrictionResolution(key);
   if (resolution) resolutions.set(key, resolution.resolved_at);
@@ -1018,7 +1088,9 @@ function frictionFactsFor(sessionId, type, params, agentName, originOverride) {
   const snoozedUntil = snooze?.until ?? null;
   const evaluation = friction.evaluateSelectorRisk({ type, selector: target.value, targetKind: target.kind, entry, live, state, origin, snoozedUntil });
   const context = friction.failureContext({ type, selector: target.value, targetKind: target.kind, entry, live, origin });
-  return { key, target, entry, live, state, origin, resolution, snooze, evaluation, context };
+  const out = { key, target, entry, live, state, origin, resolution, snooze, evaluation, context };
+  if (memo) memo.set(memoKey, out);
+  return out;
 }
 
 // --try-recovery: after a click/fill/wait fails, run it ONCE more on the alternative selector that has
@@ -1040,6 +1112,9 @@ function reliableAlternative(recovery, ownSelector) {
 
 function recoveryRetryFor(sessionId, type, params, agentName, err) {
   if (!RECOVERY_RETRY_TYPES.has(type) || typeof params?.selector !== 'string') return null;
+  // Never auto-retry on a 504 timeout: the original mutating command may already have
+  // executed on the page, so retrying on an alternative selector risks duplicate side effects.
+  if (err?.status === 504 || /timed out/i.test(String(err?.message ?? ''))) return null;
   if (friction.classifyError(err?.message) === 'eval-throw') return null;
   let facts = null;
   try { facts = frictionFactsFor(sessionId, type, params, agentName); } catch { return null; }
@@ -1056,12 +1131,13 @@ function recoveryRetryFor(sessionId, type, params, agentName, err) {
 // free. Judged against the active session if there is one, else history alone.
 function planFrictionReport(plan, agentName) {
   const sessionId = dbApi.getCurrentSession()?.id ?? -1;
+  const memo = new Map();
   const risky = [];
   let checked = 0;
   plan.slice(0, 50).forEach((step, index) => {
     if (!step || typeof step.type !== 'string') return;
     let facts = null;
-    try { facts = frictionFactsFor(sessionId, step.type, step.params ?? {}, agentName); } catch { /* one unreadable step must not hide the rest */ }
+    try { facts = frictionFactsFor(sessionId, step.type, step.params ?? {}, agentName, undefined, memo); } catch { /* one unreadable step must not hide the rest */ }
     if (!facts) return;
     checked += 1;
     const { assessment } = friction.evaluateSelectorRisk({ type: step.type, selector: facts.target.value, targetKind: facts.target.kind, entry: facts.entry, live: facts.live, state: null, origin: facts.origin, snoozedUntil: facts.snooze?.until ?? null });
@@ -1177,7 +1253,8 @@ function typeFactsFor(sessionId, type) {
 // the hot path), so "no history" means "not in the session-start snapshot".
 function liveEmergentFriction(sessionId, type, facts) {
   const lines = [];
-  if (!typeFactsFor(sessionId, type).everFailedBefore && frictionTracker.announceOnce(sessionId, 'type', type)) {
+  // O(1) indexed check via idx_actions_type_ok instead of scanning all historical rows of `type`.
+  if (!dbApi.typeEverFailed(type, sessionId) && frictionTracker.announceOnce(sessionId, 'type', type)) {
     lines.push(`"${type}" just failed for the first time ever (no earlier session recorded a failure of this type).`);
   }
   // Judged against the indexed history of OTHER sessions, so "no history" is exact: a target that
@@ -1200,10 +1277,11 @@ function liveEmergentFriction(sessionId, type, facts) {
 // exactly as quiet as it is today.
 function buildMacroRiskPreview(sessionId, steps, stepOffset, agentName) {
   const preview = [];
+  const memo = new Map();
   steps.forEach((step, i) => {
     for (const t of riskTargetsOf(step.type, step.params)) {
       let facts = null;
-      try { facts = frictionFactsFor(sessionId, t.type, t.params, agentName); } catch { /* one unreadable step must not hide the rest */ }
+      try { facts = frictionFactsFor(sessionId, t.type, t.params, agentName, undefined, memo); } catch { /* one unreadable step must not hide the rest */ }
       const e = facts?.entry;
       const live = facts?.live;
       if (!facts || (!e && !live)) continue; // no history and nothing failing this session: nothing to preview
@@ -1357,12 +1435,13 @@ function describeMacroReliability(macro) {
   const verdict = macro.runs.length >= 2 && passed / macro.runs.length < 0.5 ? ' - unreliable, check it first' : '';
   return `${passed}/${macro.runs.length} recent run(s) passed${verdict}`;
 }
-function maybeMacroMatchNudge(sessionId, res) {
+function maybeMacroMatchNudge(sessionId, res, meta) {
   try {
     const candidates = macroCandidates();
     if (!candidates?.length) return;
     const nudged = sessionMacroMatchNudged.get(sessionId) ?? new Set();
-    const recent = dbApi.listSessionActionMeta(sessionId).filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type));
+    const rows = meta ?? dbApi.listSessionActionMeta(sessionId);
+    const recent = rows.filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type));
     for (const macro of candidates) {
       if (nudged.has(macro.id) || recent.length < macro.steps.length) continue;
       const tail = recent.slice(-macro.steps.length);
@@ -1617,7 +1696,7 @@ function connectedAgentsSummary() {
 
 // ---------- Ask AI ----------
 
-async function handleAsk(sessionIdInput, question) {
+async function handleAsk(sessionIdInput, question, { focusActionId } = {}) {
   if (!question || typeof question !== 'string' || !question.trim()) {
     throw new HttpError(400, 'question is required');
   }
@@ -1644,7 +1723,7 @@ async function handleAsk(sessionIdInput, question) {
     const { match } = matchKnownIssueForError(text);
     if (match && !seenIssueIds.has(match.id)) { seenIssueIds.add(match.id); knownIssues.push(match); }
   }
-  const { system_prompt, user_prompt } = buildPrompt({ session, actions, snapshots, diffs, question, viz, consoleErrors, netErrors, verityRuns, knownIssues });
+  const { system_prompt, user_prompt } = buildPrompt({ session, actions, snapshots, diffs, question, focusActionId, viz, consoleErrors, netErrors, verityRuns, knownIssues });
 
   const askedAt = new Date().toISOString();
   let answer = null;
@@ -1723,7 +1802,12 @@ function readJsonBody(req) {
       if (failed) return;
       if (!total) { resolve({}); return; }
       try {
-        resolve(JSON.parse(Buffer.concat(chunks, total).toString('utf8')));
+        const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new HttpError(400, 'JSON body must be an object'));
+          return;
+        }
+        resolve(parsed);
       } catch {
         reject(new HttpError(400, 'invalid JSON body'));
       }
@@ -1954,23 +2038,56 @@ async function gatherReportBundle(sessionId) {
 // intents). Nothing is guessed about "recent" rows. pruneOldResults / pruneOldReadRows drop the cache.
 let actionsMemo = null; // action rows, id ascending, result bodies dropped
 let actionsMemoIndex = null; // actionId -> index in actionsMemo for O(1) dirty updates
+function slimParams(params) {
+  if (!params || typeof params !== 'object') return params;
+  const out = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined) continue;
+    if (typeof v === 'string') {
+      out[k] = v.length > 4096 ? `${v.slice(0, 4096)}…[trimmed:${v.length}]` : v;
+    } else if (v && typeof v === 'object') {
+      try {
+        const s = JSON.stringify(v);
+        out[k] = s.length > 4096 ? { _trimmed: true, bytes: s.length, ...(Array.isArray(v) ? { count: v.length } : {}) } : v;
+      } catch {
+        out[k] = { _trimmed: true };
+      }
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
 // Only a golden diff's summary is read from a result (the "still dirty" panel); every other body is dropped.
-const slimAction = (a) => ({ ...a, result: a.type === 'idb.diff' && a.result ? { summary: a.result.summary } : null, result_json: null });
+// Large mutating params (e.g. idb.putMany rows, huge eval expr) are trimmed so long-lived relays stay lean in RAM.
+const slimAction = (a) => ({
+  ...a,
+  params: slimParams(a.params),
+  params_json: null,
+  result: a.type === 'idb.diff' && a.result ? { summary: a.result.summary } : null,
+  result_json: null,
+});
 function allActionsIncremental() {
   if (!actionsMemo) {
-    actionsMemo = dbApi.listAllActions().actions.map(slimAction);
+    actionsMemo = dbApi.listAllActions({ slim: true }).actions.map(slimAction);
     actionsMemoIndex = new Map(actionsMemo.map((row, idx) => [row.id, idx]));
-    dbApi.takeDirtyActionIds(); // everything was just read fresh
+    dbApi.takeDirtyActionState(); // everything was just read fresh
   } else {
+    const { ids: dirtyIds, overflowed } = dbApi.takeDirtyActionState();
+    if (overflowed) {
+      actionsMemo = dbApi.listAllActions({ slim: true }).actions.map(slimAction);
+      actionsMemoIndex = new Map(actionsMemo.map((row, idx) => [row.id, idx]));
+      return { actions: actionsMemo, skipped: Math.max(0, dbApi.countActions() - actionsMemo.length) };
+    }
     const lastId = actionsMemo.length ? actionsMemo[actionsMemo.length - 1].id : 0;
-    const dirty = dbApi.takeDirtyActionIds().filter((id) => id <= lastId);
+    const dirty = dirtyIds.filter((id) => id <= lastId);
     if (dirty.length) {
-      for (const row of dbApi.listAllActionsByIds(dirty)) {
+      for (const row of dbApi.listAllActionsByIds(dirty, { slim: true }).actions) {
         const idx = actionsMemoIndex.get(row.id);
         if (idx !== undefined) actionsMemo[idx] = slimAction(row);
       }
     }
-    const added = dbApi.listAllActionsFrom(lastId + 1).actions.map(slimAction);
+    const added = dbApi.listAllActionsFrom(lastId + 1, { slim: true }).actions.map(slimAction);
     if (added.length) {
       for (const row of added) {
         actionsMemoIndex.set(row.id, actionsMemo.length);
@@ -2104,7 +2221,7 @@ function computeAnalytics() {
   // known-issues.json match is the entry nobody has written yet; draft only, never auto-written.
   const knownIssueCandidates = friction.buildKnownIssueCandidates(actions, { matchKnownIssues: matchKnownIssuesFor, frictionEntries: selectorFriction });
   // Declared fixed, failing again: what "mark fixed" promised to keep visible.
-  const relapsedFriction = friction.buildRelapses(resolutionRows, actions);
+  const relapsedFriction = friction.buildRelapses(resolutionRows, actions, { verityRuns });
 
   // 3. Macros recorded but never actually replayed, and macros that HAVE
   // been replayed but never once succeeded on any step (recorded,
@@ -2485,6 +2602,7 @@ function computeAnalytics() {
 // WEBSCOUT_ANALYTICS_CACHE_MS=0 turns the cache off (tests that assert on analytics across several steps).
 const ANALYTICS_CACHE_MS = process.env.WEBSCOUT_ANALYTICS_CACHE_MS ? Number(process.env.WEBSCOUT_ANALYTICS_CACHE_MS) || 0 : 5000;
 let analyticsCache = null; // { at, data }
+const dropAnalyticsCache = () => { analyticsCache = null; targetsMemo = null; };
 
 function getAnalytics() {
   const now = Date.now();
@@ -2639,7 +2757,7 @@ function frictionTargetFromBody(body, { allowScopes = true } = {}) {
 
 function resolveSuggestionsForSession(sessionId) {
   try {
-    const keys = new Set(dbApi.listActions(sessionId).map((a) => a.selector_key).filter(Boolean));
+    const keys = new Set(dbApi.listSessionActionMeta(sessionId).map((a) => a.selector_key).filter(Boolean));
     const out = [];
     for (const key of keys) {
       const rows = dbApi.listFrictionKeyHistory(key, { excludeSessionId: -1, recoverySessions: 0 });
@@ -2716,18 +2834,21 @@ const REPO_ROOT = path.join(__dirname, '..', '..');
 
 function gitOneLine(args) {
   try {
-    return execSync(`git ${args}`, { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+    const r = spawnSync('git', args, { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, windowsHide: true });
+    return r.status === 0 && !r.error ? (r.stdout.trim() || null) : null;
   } catch {
     return null; // not a git checkout, git not on PATH, no remote configured, etc.
   }
 }
 
 function computeRepoInfo() {
+  const logOut = gitOneLine(['log', '-1', '--format=%H\n%cI']);
+  const [commit = null, commitDate = null] = logOut ? logOut.split('\n') : [];
   return {
-    remoteUrl: gitOneLine('remote get-url origin'),
-    branch: gitOneLine('branch --show-current'),
-    commit: gitOneLine('rev-parse HEAD'),
-    commitDate: gitOneLine('log -1 --format=%cI'),
+    remoteUrl: gitOneLine(['remote', 'get-url', 'origin']),
+    branch: gitOneLine(['branch', '--show-current']),
+    commit: commit || null,
+    commitDate: commitDate || null,
   };
 }
 
@@ -2835,7 +2956,9 @@ const routes = [
         delete process.env.WEBSCOUT_AI_BACKEND_URL;
       } else {
         if (typeof body.aiBackendUrl !== 'string') throw new HttpError(400, 'aiBackendUrl must be a string');
-        try { new URL(body.aiBackendUrl); } catch { throw new HttpError(400, 'aiBackendUrl must be a valid URL'); }
+        let parsedUrl;
+        try { parsedUrl = new URL(body.aiBackendUrl); } catch { throw new HttpError(400, 'aiBackendUrl must be a valid URL'); }
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') throw new HttpError(400, 'aiBackendUrl must use http:// or https://');
         process.env.WEBSCOUT_AI_BACKEND_URL = body.aiBackendUrl;
       }
       log(`AI backend URL ${body.aiBackendUrl === null ? 'reset to default' : `set to ${body.aiBackendUrl}`} via dashboard settings`);
@@ -3002,7 +3125,7 @@ const routes = [
   },
 
   // Macro routes (record/replay) live in routes-macros.mjs.
-  ...macroRoutes({ allActionsIncremental, broadcastUpdate, bumpMutationCounter, buildMacroRiskPreview, buildMacroSelectorSuggestions, COMMAND_TIMEOUT_MS, dbApi, DEFAULT_AGENT, DEFAULT_MACRO_TYPES, dispatchCommand, frictionFactsFor, frictionTracker, getAnalytics, goalWordSet, HOST, HttpError, jaccardSimilarity, LONG_POLL_TYPES, lookupReadCache, MACRO_CONTEXT_SIMILARITY_THRESHOLD, matchKnownIssueForError, MUTATING_TYPES, noteCacheHit, noteScopedRead, readCacheKey, readJsonBody, requireActiveSession, SNAPSHOT_TIMEOUT_MS, storeReadCache, withLoggedAction }),
+  ...macroRoutes({ allActionsIncremental, broadcastUpdate, bumpMutationCounter, getMutationCounter, buildMacroRiskPreview, buildMacroSelectorSuggestions, COMMAND_TIMEOUT_MS, dbApi, DEFAULT_AGENT, DEFAULT_MACRO_TYPES, dispatchCommand, frictionFactsFor, frictionTracker, getAnalytics, goalWordSet, HOST, HttpError, jaccardSimilarity, LONG_POLL_TYPES, lookupReadCache, MACRO_CONTEXT_SIMILARITY_THRESHOLD, matchKnownIssueForError, MUTATING_TYPES, noteCacheHit, noteScopedRead, readCacheKey, readJsonBody, requireActiveSession, SNAPSHOT_TIMEOUT_MS, storeReadCache, withLoggedAction }),
 
   {
     // Cross-session search over every session's own action log (type/params/
@@ -3016,21 +3139,7 @@ const routes = [
       const { searchParams } = new URL(req.url, `http://${HOST}`);
       const q = (searchParams.get('q') || '').trim().toLowerCase();
       if (!q) throw new HttpError(400, 'q is required');
-      const matches = [];
-      for (const s of dbApi.listSessions()) {
-        for (const a of dbApi.listActions(s.id)) {
-          const haystack = [a.type, JSON.stringify(a.params), JSON.stringify(a.result), a.error].filter(Boolean).join(' ');
-          const idx = haystack.toLowerCase().indexOf(q);
-          if (idx === -1) continue;
-          matches.push({
-            sessionId: s.id, sessionGoal: s.goal, sessionStatus: s.status,
-            actionId: a.id, type: a.type, ok: a.ok, startedAt: a.started_at,
-            snippet: haystack.slice(Math.max(0, idx - 40), idx + q.length + 80),
-          });
-          if (matches.length >= 200) break;
-        }
-        if (matches.length >= 200) break;
-      }
+      const matches = dbApi.searchActions(q, { limit: 200 });
       return { query: q, count: matches.length, matches };
     },
   },
@@ -3053,6 +3162,7 @@ const routes = [
       if (!body.result || typeof body.result !== 'object') throw new HttpError(400, 'result (a Verity scenario-result JSON object) is required');
       dbApi.getSession(Number(body.sessionId)); // throws 'no such session' -> 404 below if invalid
       const run = dbApi.importVerityRun({ sessionId: Number(body.sessionId), label: body.label, result: body.result });
+      dropAnalyticsCache();
       broadcastUpdate('verity', Number(body.sessionId));
       return run;
     },
@@ -3107,20 +3217,7 @@ const routes = [
       let resultOut;
       let freshActionId;
       const isDryRunPut = (type === 'idb.put' || type === 'idb.putMany') && params?.dryRun === true;
-      const runWithRecovery = async () => {
-        try {
-          return { outcome: await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate), ranParams: params };
-        } catch (err) {
-          if (MUTATING_TYPES.has(type) && err instanceof HttpError && err.status === 504) bumpMutationCounter(session.id);
-          const retry = body.tryRecovery === true || (body.tryRecovery !== false && session.auto_recover) ? recoveryRetryFor(session.id, type, params, agentName, err) : null;
-          if (!retry) throw err;
-          const outcome = await dispatchTracked(session, type, retry.params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
-          const noticeText = `"${params.selector}" (${type}) failed; ran "${retry.recovery.selector}" instead (it worked ${retry.recovery.worked} of ${retry.recovery.of} times after this failure)`.replace(/[^\x20-\x7e]/g, '?');
-          res.setHeader('x-webscout-recovered', noticeText);
-          notify(res, session.id, { kind: 'recovered', message: noticeText, next: [notices.whyCommand(friction.typeFamily(type), params.selector)] });
-          return { outcome, ranParams: retry.params };
-        }
-      };
+      const runWithRecovery = () => dispatchWithRecovery(session, type, params, agentName, dispatchTimeoutMs, { autoRemediate: !!body.autoRemediate, tryRecovery: body.tryRecovery }, res);
       if (session.strict_crv && STRICT_CRV_TYPES.has(type) && !isDryRunPut) {
         const autoStores = session.strict_crv_stores || undefined;
         const before = await withLoggedAction(session.id, 'idb.snapshot', { auto: true, phase: 'before', for: type, stores: autoStores }, () => dispatchCommand('idb.snapshot', { stores: autoStores }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
@@ -3145,8 +3242,9 @@ const routes = [
         broadcastUpdate('action', session.id);
         broadcastUpdate('snapshot', session.id);
         broadcastUpdate('diff', session.id);
-        maybeMidSessionNudge(session.id, res);
-        maybeMacroMatchNudge(session.id, res);
+        const sessionMeta = dbApi.listSessionActionMeta(session.id);
+        maybeMidSessionNudge(session.id, res, sessionMeta);
+        maybeMacroMatchNudge(session.id, res, sessionMeta);
 
         const compactSamples = session.strict_crv_compact
           ? Object.fromEntries(Object.entries(savedDiff.summary).map(([store]) => [store, sampleStoreDiff(diffOutcome.result.diff[store])]).filter(([, s]) => Object.keys(s).length))
@@ -3167,8 +3265,9 @@ const routes = [
         const { result, actionId } = outcome;
         noteScopedRead(session.id, result, { agentName, type, params: ranParams });
         broadcastUpdate('action', session.id);
-        maybeMidSessionNudge(session.id, res);
-        maybeMacroMatchNudge(session.id, res);
+        const sessionMeta = dbApi.listSessionActionMeta(session.id);
+        maybeMidSessionNudge(session.id, res, sessionMeta);
+        maybeMacroMatchNudge(session.id, res, sessionMeta);
         resultOut = result;
         freshActionId = actionId;
       }
@@ -3349,23 +3448,13 @@ const routes = [
         return afterList.length >= cursor.len ? afterList.slice(cursor.len) : afterList;
       };
       const dispatchTimeoutMs = LONG_POLL_TYPES.has(type) ? (Number(params?.timeoutMs) || 15000) + 5000 : COMMAND_TIMEOUT_MS;
-      let outcome;
-      try {
-        outcome = await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
-      } catch (err) {
-        if (MUTATING_TYPES.has(type) && err instanceof HttpError && err.status === 504) bumpMutationCounter(session.id);
-        const retry = body.tryRecovery === true || (body.tryRecovery !== false && session.auto_recover) ? recoveryRetryFor(session.id, type, params, agentName, err) : null;
-        if (!retry) throw err;
-        outcome = await dispatchTracked(session, type, retry.params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
-        const noticeText = `"${params.selector}" (${type}) failed; ran "${retry.recovery.selector}" instead (it worked ${retry.recovery.worked} of ${retry.recovery.of} times after this failure)`.replace(/[^\x20-\x7e]/g, '?');
-        res.setHeader('x-webscout-recovered', noticeText);
-        notify(res, session.id, { kind: 'recovered', message: noticeText, next: [notices.whyCommand(friction.typeFamily(type), params.selector)] });
-      }
+      const { outcome } = await dispatchWithRecovery(session, type, params, agentName, dispatchTimeoutMs, { autoRemediate: !!body.autoRemediate, tryRecovery: body.tryRecovery }, res);
       const { result: actionResult, actionId } = outcome;
       broadcastUpdate('action', session.id);
       if (MUTATING_TYPES.has(type)) bumpMutationCounter(session.id);
-      maybeMidSessionNudge(session.id, res);
-      maybeMacroMatchNudge(session.id, res);
+      const sessionMeta = dbApi.listSessionActionMeta(session.id);
+      maybeMidSessionNudge(session.id, res, sessionMeta);
+      maybeMacroMatchNudge(session.id, res, sessionMeta);
       const report = await verifyAgainstBaseline(session, agentName, { baseline, stores, expect: body.expect, allowExtra: body.allowExtra, samples: body.samples, verbose: body.verbose });
       // Optional DOM / Net / Console witness assertions evaluated in the same crv run round trip.
       let witness = null;
@@ -3498,7 +3587,8 @@ const routes = [
       const baseline = { ...savedBaseline, stores: before.result.stores };
       broadcastUpdate('snapshot', session.id);
       const dispatchTimeoutMs = LONG_POLL_TYPES.has(type) ? (Number(params?.timeoutMs) || 15000) + 5000 : COMMAND_TIMEOUT_MS;
-      const { result: actionResult, actionId: replayedActionId } = await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!body.autoRemediate);
+      const { outcome: repairOutcome } = await dispatchWithRecovery(session, type, params, agentName, dispatchTimeoutMs, { autoRemediate: !!body.autoRemediate, tryRecovery: body.tryRecovery }, res);
+      const { result: actionResult, actionId: replayedActionId } = repairOutcome;
       broadcastUpdate('action', session.id);
       if (MUTATING_TYPES.has(type)) bumpMutationCounter(session.id);
       const report = await verifyAgainstBaseline(session, agentName, { baseline, stores, expect: body.expect, allowExtra: body.allowExtra, samples: body.samples, verbose: body.verbose });
@@ -3614,7 +3704,8 @@ const routes = [
     pattern: /^\/ask$/,
     handler: async (req) => {
       const body = await readJsonBody(req);
-      return handleAsk(body.sessionId ? Number(body.sessionId) : body.session_id ? Number(body.session_id) : null, body.question);
+      const focusActionId = body.focusActionId !== undefined ? Number(body.focusActionId) : undefined;
+      return handleAsk(body.sessionId ? Number(body.sessionId) : body.session_id ? Number(body.session_id) : null, body.question, { focusActionId });
     },
   },
 ];
@@ -3622,7 +3713,40 @@ const routes = [
 let dashboardHtmlCache = null; // { mtimeMs, html }
 const DASHBOARD_CSP = "default-src 'self'; script-src 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'";
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1', HOST]);
+function isAllowedRelayHost(hostHeader) {
+  if (!hostHeader) return true;
+  const raw = String(hostHeader).trim().toLowerCase();
+  const hostOnly = raw.startsWith('[') ? raw.replace(/\]:\d+$/, ']') : raw.replace(/:\d+$/, '');
+  return LOOPBACK_HOSTS.has(hostOnly);
+}
+function isAllowedRelayOrigin(originHeader) {
+  if (!originHeader) return true;
+  try {
+    const u = new URL(originHeader);
+    return (u.protocol === 'http:' || u.protocol === 'https:') && LOOPBACK_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
+  // Reject DNS rebinding (non-loopback Host) and cross-site browser CSRF on mutating routes.
+  if (!isAllowedRelayHost(req.headers.host)) {
+    sendJson(res, 403, { ok: false, error: `forbidden Host header "${req.headers.host}"` });
+    return;
+  }
+  if (req.method === 'POST' || req.method === 'PUT' || req.method === 'DELETE') {
+    if (String(req.headers['sec-fetch-site'] ?? '').toLowerCase() === 'cross-site' || !isAllowedRelayOrigin(req.headers.origin)) {
+      sendJson(res, 403, { ok: false, error: 'cross-origin mutating requests to the local relay are forbidden' });
+      return;
+    }
+    const ct = String(req.headers['content-type'] ?? '').trim().toLowerCase();
+    if (ct && !ct.startsWith('application/json')) {
+      sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' });
+      return;
+    }
+  }
   let pathname;
   try {
     pathname = new URL(req.url, `http://${HOST}`).pathname;
@@ -3639,6 +3763,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+    req.socket?.setKeepAlive?.(true, 30000);
     res.flushHeaders?.();
     res.write('retry: 2000\n\n');
     sseClients.add(res);
@@ -3706,6 +3831,7 @@ server.on('upgrade', (req, socket) => {
     if (entry && entry.socket === socket) {
       agents.delete(agentNameRef);
       rejectPendingForAgent(agentNameRef, 'socket error');
+      broadcastUpdate('agent', null);
     }
   });
   let pathname;
@@ -3732,6 +3858,7 @@ server.on('upgrade', (req, socket) => {
   const origin = searchParams.get('origin') || null;
   const pagePath = (searchParams.get('path') || '').slice(0, 300) || null;
   const accept = crypto.createHash('sha1').update(key + WS_MAGIC).digest('base64');
+  socket.setKeepAlive?.(true, 30000);
   socket.write(
     'HTTP/1.1 101 Switching Protocols\r\n'
     + 'Upgrade: websocket\r\n'
@@ -3765,7 +3892,9 @@ server.on('upgrade', (req, socket) => {
       return;
     }
     entry.chunks.push(chunk);
-    // Only flatten chunks when we have enough bytes to inspect/consume frames.
+    // Avoid O(N^2) Buffer.concat while a multi-chunk frame is still arriving.
+    const needed = peekWsFrameSize(entry.chunks, entry.bufferedBytes);
+    if (needed === null || entry.bufferedBytes < needed) return;
     let buf = entry.chunks.length === 1 ? entry.chunks[0] : Buffer.concat(entry.chunks, entry.bufferedBytes);
     let offset = 0;
     for (;;) {
@@ -3779,8 +3908,13 @@ server.on('upgrade', (req, socket) => {
         return;
       }
       if (frame.opcode === 0x8) { // close
-        socket.end(encodeCloseFrame());
+        if (agents.get(agentName)?.socket === socket) {
+          agents.delete(agentName);
+          broadcastUpdate('agent', null);
+        }
         rejectPendingForAgent(agentName, 'close frame received');
+        try { socket.end(encodeCloseFrame()); } catch { /* ignore */ }
+        setTimeout(() => { if (!socket.destroyed) socket.destroy(); }, 2000).unref();
         return;
       }
       if (frame.opcode === 0x9) { // ping -> pong
@@ -3838,14 +3972,40 @@ if (isMainModule) {
     writePidfile(PORT);
     registerRelay({ pid: process.pid, port: PORT, dir: null, startedAt: new Date().toISOString() });
     reapLeakedRelays();
+    let shuttingDown = false;
     const gracefulExit = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      for (const [id, entry] of pending) {
+        clearTimeout(entry.timer);
+        entry.reject(new HttpError(503, 'relay shutting down'));
+        pending.delete(id);
+      }
+      for (const res of sseClients) {
+        try { res.end(); } catch { /* ignore */ }
+      }
+      sseClients.clear();
+      for (const [, entry] of agents) {
+        try { entry.socket.destroy(); } catch { /* ignore */ }
+      }
+      agents.clear();
       removePidfile(PORT);
       unregisterRelay(process.pid, null);
-      try { dbApi.closeDb(); } catch { /* best effort */ }
-      process.exit(0);
+      const finish = () => {
+        try { dbApi.closeDb(); } catch { /* best effort */ }
+        process.exit(0);
+      };
+      setTimeout(finish, 2000).unref();
+      try { server.close(finish); } catch { finish(); }
     };
     for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, gracefulExit);
     process.on('exit', () => { removePidfile(PORT); unregisterRelay(process.pid, null); });
+    setInterval(() => {
+      for (const res of sseClients) {
+        if (res.destroyed || res.writableEnded) { sseClients.delete(res); continue; }
+        try { res.write(': keepalive\n\n'); } catch { sseClients.delete(res); try { res.destroy(); } catch { /* ignore */ } }
+      }
+    }, 25000).unref();
     if (process.env.WEBSCOUT_NO_HOST_SCAN !== '1') { hostHealth.getHostHealth().catch(() => {}); setInterval(() => hostHealth.getHostHealth({ force: true }).catch(() => {}), 10 * 60 * 1000).unref(); }
     setInterval(() => { try { dbApi.snapshotSavings('storage', dbApi.getTokenSavingsReport().byKind.storage.bytesSaved); } catch { /* best effort */ } }, 6 * 3600 * 1000).unref();
     log(`listening on http://${HOST}:${PORT} (bound to localhost only)`);

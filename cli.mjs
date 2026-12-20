@@ -113,7 +113,18 @@ function readJsonArg(raw, fileValue, label) {
 // replace? Never awaited (a "help" command must stay instant) and never lets a down/slow relay
 // affect the exit code - see token-report's helpUsage.
 function noteHelpUsage(kind) {
-  request('POST', '/help-used', { kind }, { autostart: false }).catch(() => {});
+  try {
+    const payload = Buffer.from(JSON.stringify({ kind }), 'utf8');
+    const req = http.request(`${BASE}/help-used`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': payload.length },
+      timeout: 1500,
+    }, (res) => { res.resume(); res.socket?.unref?.(); });
+    req.on('socket', (s) => s.unref());
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => {});
+    req.end(payload);
+  } catch { /* best-effort only */ }
 }
 
 // The help text lives in usage.txt, not a template literal here - a single
@@ -629,11 +640,13 @@ async function handleMacro(sub, rawArgs) {
     let confirm;
     let full;
     let bisect;
+    let runAgent;
     ({ args, value: continueOnError } = extractBooleanFlag(args, '--continue-on-error'));
     ({ args, value: fromStep } = extractFlag(args, '--from-step'));
     ({ args, value: confirm } = extractBooleanFlag(args, '--confirm'));
     ({ args, value: full } = extractBooleanFlag(args, '--full'));
     ({ args, value: bisect } = extractBooleanFlag(args, '--bisect'));
+    ({ args, value: runAgent } = extractFlag(args, '--agent'));
     const id = args[0];
     if (!id) throw new Error('macro run requires an id');
     try {
@@ -647,7 +660,7 @@ async function handleMacro(sub, rawArgs) {
       const compactNote = macro.compacted_steps_removed ? ` (${macro.compacted_steps_removed} duplicate step(s) already compacted out at record time)` : '';
       console.error(`NOTE: estimated cost of this replay ~${estTokens} tokens across ${macro.steps.length} step(s)${compactNote} (historical per-type averages - see "token-report").`);
     } catch { /* best-effort estimate only, never block the run */ }
-    const result = await request('POST', `/macros/${id}/run`, { agent: agentFlag, continueOnError, confirm, full, ...(bisect ? { bisect: true } : {}), fromStep: fromStep !== undefined ? Number(fromStep) : undefined });
+    const result = await request('POST', `/macros/${id}/run`, { agent: runAgent ?? agentFlag, continueOnError, confirm, full, ...(bisect ? { bisect: true } : {}), fromStep: fromStep !== undefined ? Number(fromStep) : undefined });
     // riskPreview is the whole macro's risk shape, computed BEFORE any step ran (riskiest
     // first) - printed ahead of printResult's per-step output so it reads as a preview, not
     // a recap of what just happened. Omitted server-side entirely for a macro with no risky
@@ -811,9 +824,13 @@ async function handleRepair(sub, rawArgs) {
     ({ args, value: samplesFlag } = extractFlag(args, '--samples'));
     ({ args, value: allowExtraFlag } = extractBooleanFlag(args, '--allow-extra'));
     ({ args, value: verboseFlag } = extractBooleanFlag(args, '--verbose'));
+    let verifyAgent; let verifyAckRisk; let verifyTryRecovery;
+    ({ args, value: verifyAgent } = extractFlag(args, '--agent'));
+    ({ args, value: verifyAckRisk } = extractBooleanFlag(args, '--ack-risk'));
+    ({ args, value: verifyTryRecovery } = extractBooleanFlag(args, '--try-recovery'));
     if (!storesFlag || !typeFlag) throw new Error('repair verify requires --stores and --type (same shape as "crv run")');
     const result = await request('POST', '/repair/verify', {
-      agent: agentFlag,
+      agent: verifyAgent ?? agentFlag,
       stores: storesFlag.split(',').map((s) => s.trim()).filter(Boolean),
       type: typeFlag,
       params: paramsFlag ? JSON.parse(paramsFlag) : {},
@@ -821,8 +838,8 @@ async function handleRepair(sub, rawArgs) {
       patchActionId: patchActionIdFlag !== undefined ? Number(patchActionIdFlag) : undefined,
       samples: samplesFlag !== undefined ? Number(samplesFlag) : undefined,
       allowExtra: allowExtraFlag, verbose: verboseFlag,
-      ...(ackRiskFlag ? { ackRisk: true } : {}),
-      ...(tryRecoveryFlag ? { tryRecovery: true } : {}),
+      ...(verifyAckRisk || ackRiskFlag ? { ackRisk: true } : {}),
+      ...(verifyTryRecovery || tryRecoveryFlag ? { tryRecovery: true } : {}),
     });
     printResult(result);
     // Same exit-code convention as macro run / session assert: a failing
@@ -849,13 +866,19 @@ function watchIdbStore(store, countGte, timeoutMs) {
   const limit = Number(timeoutMs) || 30000;
   const start = Date.now();
   let lastCount = null;
+  let inFlight = false;
+  let queued = false;
   return new Promise((resolve, reject) => {
     let settled = false;
     const req = http.get(`${BASE}/events`, (res) => {
       let buf = '';
       const check = async () => {
+        if (settled) return;
+        if (inFlight) { queued = true; return; }
+        inFlight = true;
         try {
-          const dump = await send('idb.dump', { store });
+          const dump = await send('idb.dump', { store, countOnly: true });
+          if (settled) return;
           if (dump.count !== lastCount) {
             console.log(JSON.stringify({ at: new Date().toISOString(), store, count: dump.count, delta: lastCount === null ? null : dump.count - lastCount }));
             lastCount = dump.count;
@@ -863,6 +886,9 @@ function watchIdbStore(store, countGte, timeoutMs) {
           }
         } catch (err) {
           console.error('watch check failed:', err.message);
+        } finally {
+          inFlight = false;
+          if (queued && !settled) { queued = false; check(); }
         }
       };
       check();
@@ -874,6 +900,8 @@ function watchIdbStore(store, countGte, timeoutMs) {
           check();
         }
       });
+      res.on('end', finish);
+      res.on('close', finish);
       res.on('error', (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
     });
     req.on('error', (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
@@ -914,11 +942,12 @@ function watchNotices({ seconds, count, session }) {
           if (count && seen >= count) finish(seen);
         }
       });
+      res.on('end', () => finish(seen));
+      res.on('close', () => finish(seen));
       res.on('error', (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
     });
     req.on('error', (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } });
-    const timer = seconds ? setTimeout(() => finish(seen), seconds * 1000) : { unref() {} };
-    if (!seconds) clearTimeout(timer);
+    const timer = seconds ? setTimeout(() => finish(seen), seconds * 1000) : null;
   });
 }
 
@@ -1219,12 +1248,14 @@ async function main() {
       return;
     }
     if (sub === 'resolve' || sub === 'unresolve' || sub === 'explain') {
+      let explainAgent;
+      if (sub === 'explain') ({ args: fargs, value: explainAgent } = extractFlag(fargs, '--agent'));
       const [type, target] = fargs;
       if (!type || !target) throw new Error(`friction ${sub} requires <type> <selector>, e.g. friction ${sub} dom.click "#submit" (for idb.* types the second argument is the store name)`);
       const aim = type.startsWith('idb.') && type !== 'idb.list' ? { store: target } : { selector: target };
       if (sub === 'explain') {
         const q = new URLSearchParams({ type, ...aim });
-        if (agentFlag) q.set('agent', agentFlag);
+        if (explainAgent ?? agentFlag) q.set('agent', explainAgent ?? agentFlag);
         printResult(await request('GET', `/friction/explain?${q}`));
       } else {
         printResult(await request('POST', `/friction/${sub}`, { type, ...aim, note }));
@@ -1374,6 +1405,29 @@ async function main() {
   // worked after that failure, run it once (relay.mjs's recoveryRetryFor). The reply header says what ran.
   ({ args, value: tryRecoveryFlag } = extractBooleanFlag(args, '--try-recovery'));
   ({ args, value: autoRemediateFlag } = extractBooleanFlag(args, '--auto-remediate'));
+
+  // Handle `eval` BEFORE the ~45 shared extractFlag calls below so unquoted JS tokens
+  // matching flags like `--count`, `--to`, or `--text` are never silently stripped from expr.
+  if (command === 'eval') {
+    let evalFile;
+    let evalTimeout;
+    ({ args, value: evalFile } = extractFlag(args, '--file'));
+    ({ args, value: evalTimeout } = extractFlag(args, '--timeout'));
+    let expr;
+    if (evalFile) {
+      expr = fs.readFileSync(evalFile, 'utf8');
+      if (!expr.trim()) {
+        throw new Error(`--file ${evalFile} read as empty/whitespace-only - on Windows/Git Bash a POSIX-style path (e.g. /tmp/...) may not resolve the way you expect; write the script to a real path under your scratchpad directory and pass that.`);
+      }
+    } else {
+      expr = args.join(' ');
+    }
+    if (/^\s*\(\s*(async\s+)?\(\s*\)\s*=>\s*\{[\s\S]*\}\s*\)\s*\(\s*\)\s*;?\s*$/.test(expr)) {
+      console.error('NOTE: expr looks like a hand-wrapped IIFE ("(async () => { ... })();"). This is usually unnecessary now (eval already falls back to a statement body for multi-statement input) and can silently swallow a `return` nested inside it. Consider writing expr as a plain statement body instead - see eval\'s help text.');
+    }
+    printResult(await send('eval', { expr, timeoutMs: evalTimeout !== undefined ? Number(evalTimeout) : undefined }));
+    return;
+  }
   {
     const shape = {};
     for (const [flag, key] of [['--table', 'table'], ['--if-changed', 'ifChanged'], ['--delta', 'delta'], ['--peek', 'peek'], ['--no-guard', 'noGuard']]) {
@@ -1548,53 +1602,16 @@ async function main() {
     return;
   }
 
-  if (command === 'eval') {
-    // --file <path> reads the expression/statement body from disk instead
-    // of the CLI arg string - shell quoting a multi-line JS payload (nested
-    // quotes, heredoc-to-var, "unexpected EOF" on any embedded newline) was
-    // the single biggest time-sink in a real session; writing the script to
-    // a file and passing --file sidesteps shell quoting entirely.
-    let expr;
-    if (fileValue) {
-      // fs.readFileSync throwing ENOENT is the easy case - the confirmed
-      // real gotcha is a path that SEEMS to read (no throw) but is empty or
-      // whitespace-only, e.g. a POSIX-style /tmp/... path that doesn't
-      // resolve the way the caller expects on Windows/Git Bash, silently
-      // producing an empty string instead of erroring - which then evals as
-      // a no-op expression and returns {} with zero signal anything went
-      // wrong. Fail loud here instead.
-      expr = fs.readFileSync(fileValue, 'utf8');
-      if (!expr.trim()) {
-        throw new Error(`--file ${fileValue} read as empty/whitespace-only - on Windows/Git Bash a POSIX-style path (e.g. /tmp/...) may not resolve the way you expect; write the script to a real path under your scratchpad directory and pass that.`);
-      }
-    } else {
-      expr = args.join(' ');
-    }
-    // A hand-written `(async () => { ... })();` wrapper is unnecessary
-    // (the relay-side statement-body fallback already handles multiple
-    // statements) and actively dangerous: the trailing `;` breaks the
-    // single-EXPRESSION parse attempt, falling into that fallback anyway,
-    // where a `return` nested inside THIS inner function never reaches the
-    // outer one - silently yielding undefined (confirmed live, twice, in a
-    // real session before the cause was found). Warn, don't block - a
-    // caller with a real reason to nest an IIFE (rare) can ignore this.
-    if (/^\s*\(\s*(async\s+)?\(\s*\)\s*=>\s*\{[\s\S]*\}\s*\)\s*\(\s*\)\s*;?\s*$/.test(expr)) {
-      console.error('NOTE: expr looks like a hand-wrapped IIFE ("(async () => { ... })();"). This is usually unnecessary now (eval already falls back to a statement body for multi-statement input) and can silently swallow a `return` nested inside it. Consider writing expr as a plain statement body instead - see eval\'s help text.');
-    }
-    printResult(await send('eval', { expr, timeoutMs: timeoutValue !== undefined ? Number(timeoutValue) : undefined }));
-    return;
-  }
-
   if (command === 'ask') {
     let a = args;
-    let sessionId;
-    if (a[0] === '--session') {
+    let sessionId = sessionValue;
+    if (!sessionId && a[0] === '--session') {
       sessionId = a[1];
       a = a.slice(2);
     }
     const question = a.join(' ');
     if (!question) throw new Error('ask requires a question');
-    printResult(await request('POST', '/ask', { sessionId: sessionId ?? undefined, question }));
+    printResult(await request('POST', '/ask', { sessionId: sessionId ? Number(sessionId) : undefined, question }));
     return;
   }
 
@@ -1604,8 +1621,10 @@ async function main() {
   // shell arg - same fix, same reason, as eval --file: shell-quoting a
   // selector with nested quotes/brackets/attribute-value strings through
   // bash was a real, repeated time-sink. Only affects dom subcommands that
-  // take a selector as their first positional arg.
+  // take a selector as their first positional arg. When --selector-file is
+  // used, remaining positionals start at subArgs[0] instead of subArgs[1].
   const domSelector = selectorFileValue ? fs.readFileSync(selectorFileValue, 'utf8').trim() : subArgs[0];
+  const afterSelector = selectorFileValue ? subArgs : subArgs.slice(1);
 
   const table = {
     dom: {
@@ -1626,9 +1645,9 @@ async function main() {
           toNth: toNthValue !== undefined ? Number(toNthValue) : undefined,
         });
       },
-      fill: () => send('dom.fill', { selector: domSelector, value: subArgs[1], nth: nthValue !== undefined ? Number(nthValue) : undefined }),
+      fill: () => send('dom.fill', { selector: domSelector, value: afterSelector[0], nth: nthValue !== undefined ? Number(nthValue) : undefined }),
       rect: () => send('dom.rect', { selector: domSelector }),
-      style: () => send('dom.computedStyle', { selector: domSelector, properties: subArgs[1] ? subArgs[1].split(',').map((s) => s.trim()) : undefined }),
+      style: () => send('dom.computedStyle', { selector: domSelector, properties: afterSelector[0] ? afterSelector[0].split(',').map((s) => s.trim()) : undefined }),
       wait: () => send('dom.wait', { selector: domSelector, text: textValue, timeoutMs: timeoutValue !== undefined ? Number(timeoutValue) : undefined, changed: changedValue, stable: stableValue, stableCount: stableCountValue !== undefined ? Number(stableCountValue) : undefined }),
       pick: () => send('dom.pick', { timeoutMs: timeoutValue !== undefined ? Number(timeoutValue) : undefined }),
       // Click, then wait for a (possibly different) --wait-selector to reach
@@ -1656,7 +1675,7 @@ async function main() {
       // Ancestor chain of enclosing component names only (not full
       // props/state per level) - orient first, then `react inspect` a more
       // specific selector.
-      tree: () => send('react.tree', { selector: domSelector, nth: nthValue !== undefined ? Number(nthValue) : undefined, maxDepth: subArgs[1] !== undefined ? Number(subArgs[1]) : undefined }),
+      tree: () => send('react.tree', { selector: domSelector, nth: nthValue !== undefined ? Number(nthValue) : undefined, maxDepth: afterSelector[0] !== undefined ? Number(afterSelector[0]) : undefined }),
     },
     idb: {
       'seed-template': () => send('idb.seedTemplate', { store: subArgs[0] }),
@@ -1800,7 +1819,15 @@ async function main() {
         const result = await send('idb.putMany', { store, rows });
         const file = manifestPath(manifestValue);
         const manifest = readManifest(file);
-        const ids = (result.rows || []).map((row) => (Array.isArray(result.keyPath) ? result.keyPath.map((k) => row?.[k]) : row?.[result.keyPath]));
+        const pathVal = (obj, kp) => {
+          if (!obj || typeof obj !== 'object' || typeof kp !== 'string') return undefined;
+          if (kp in obj) return obj[kp];
+          if (!kp.includes('.')) return undefined;
+          let cur = obj;
+          for (const seg of kp.split('.')) { if (cur == null || typeof cur !== 'object') return undefined; cur = cur[seg]; }
+          return cur;
+        };
+        const ids = (result.rows || []).map((row) => (Array.isArray(result.keyPath) ? result.keyPath.map((k) => pathVal(row, k)) : pathVal(row, result.keyPath)));
         let entry = manifest.entries.find((e) => e.store === store);
         if (!entry) { entry = { store, ids: [] }; manifest.entries.push(entry); }
         entry.ids.push(...ids);
@@ -1819,10 +1846,17 @@ async function main() {
         const manifest = readManifest(file);
         if (!manifest.entries.length) return { cleaned: [], note: `no manifest entries at ${file} - nothing to clean up` };
         const cleaned = [];
+        const remaining = [];
         for (const entry of manifest.entries) {
           if (!entry.ids.length) continue;
           const result = await send('idb.deleteMany', { store: entry.store, keys: entry.ids });
           cleaned.push({ store: entry.store, ...result });
+          const failedKeys = Array.isArray(result?.failedKeys) ? result.failedKeys : [];
+          if (failedKeys.length) remaining.push({ store: entry.store, ids: failedKeys });
+        }
+        if (remaining.length) {
+          writeManifest(file, { entries: remaining });
+          return { cleaned, remaining, manifest: file, warning: 'some manifest keys failed to delete and were kept in the manifest' };
         }
         try { fs.unlinkSync(file); } catch { /* already gone, or never written - either way nothing left to clean */ }
         return { cleaned, manifest: file };

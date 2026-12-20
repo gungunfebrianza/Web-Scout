@@ -205,6 +205,7 @@ export function macroRoutes(d) {
             stepRiskWarning = assessment.message;
           }
         } catch { /* best-effort - friction bookkeeping never blocks a replay */ }
+        const mutationCounterBefore = typeof d.getMutationCounter === 'function' ? d.getMutationCounter(session.id) : undefined;
         try {
           const { result, actionId } = await withLoggedAction(session.id, step.type, { ...step.params, via: 'macro', macroId: macro.id, macroName: macro.name, macroRun }, () => dispatchCommand(step.type, step.params ?? {}, stepTimeoutMs, agentName), agentName);
           // A macro's mutating steps (idb.put/delete/eval/...) previously
@@ -216,7 +217,7 @@ export function macroRoutes(d) {
           // path above.
           if (MUTATING_TYPES.has(step.type)) bumpMutationCounter(session.id);
           noteScopedRead(session.id, result, { agentName, type: step.type, params: step.params });
-          if (cacheKey) storeReadCache(session.id, cacheKey, result, actionId);
+          if (cacheKey) storeReadCache(session.id, cacheKey, result, actionId, mutationCounterBefore);
           results.push({ type: step.type, ok: true, result, actionId, durationMs: Date.now() - stepStartedAt, ...(stepRiskWarning ? { riskWarning: stepRiskWarning } : {}) });
         } catch (err) {
           if (MUTATING_TYPES.has(step.type) && (err?.status === 504 || /timed out/i.test(String(err?.message ?? '')))) {

@@ -97,7 +97,8 @@ export function groupBrowsers(procs, deps, { now = Date.now() } = {}) {
     // No marker: Edge's real browser always has a dead parent (the launched msedge.exe is a trampoline),
     // so a young unmarked group may still be someone's live run. Only call it an orphan after 10 minutes.
     const oldEnough = started.length ? now - Math.min(...started) > UNMARKED_GRACE_MS : true;
-    const orphan = kind !== 'crv-tab' && headless && (ownerPid ? !ownerAlive : (!externalParentAlive && oldEnough));
+    // Headed CRV tabs and unmarked operator CRV tabs are never orphans; headless CRV tabs with a dead explicit owner are.
+    const orphan = headless && (kind === 'crv-tab' ? !!(ownerPid && !ownerAlive) : (ownerPid ? !ownerAlive : (!externalParentAlive && oldEnough)));
     return {
       profile: g.profile,
       kind,

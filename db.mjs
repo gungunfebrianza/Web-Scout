@@ -677,16 +677,24 @@ function buildColumnDictionary(rows) {
   const dict = {};
   const indexOf = {};
   for (const field of candidateFields) {
-    const rawKeys = [...valueCounts.get(field).keys()];
+    // Only encode repeated values (>= COLUMN_DICT_MIN_REPEATS) and sort deterministically so
+    // dict indices stay stable across snapshots, preserving snapshot_rows dedup.
+    const rawKeys = [...valueCounts.get(field).entries()]
+      .filter(([, count]) => count >= COLUMN_DICT_MIN_REPEATS)
+      .map(([vj]) => vj)
+      .sort();
+    if (!rawKeys.length) continue;
     dict[field] = rawKeys.map((vj) => JSON.parse(vj));
     indexOf[field] = new Map(rawKeys.map((vj, i) => [vj, i]));
   }
+  const encodedFields = new Set(Object.keys(dict));
+  if (!encodedFields.size) return null;
   const compactRows = rows.map((row) => {
     if (!row || typeof row !== 'object') return row;
     const out = {};
     for (const [k, v] of Object.entries(row)) {
       if (v === undefined) continue;
-      if (candidateFields.has(k)) {
+      if (encodedFields.has(k)) {
         const idx = indexOf[k].get(JSON.stringify(v));
         out[k] = idx !== undefined ? { $d: idx } : v;
       } else {
@@ -699,7 +707,7 @@ function buildColumnDictionary(rows) {
   const compactRowsJson = JSON.stringify(compactRows);
   const compactBytes = compactRowsJson.length + JSON.stringify(dict).length;
   if (compactBytes >= rawBytes) return null;
-  return { dict, rows: compactRows, bytesSaved: rawBytes - compactRowsJson.length };
+  return { dict, rows: compactRows, bytesSaved: rawBytes - compactBytes };
 }
 
 function expandColumnDictionary(rows, dict) {
@@ -958,6 +966,7 @@ export function getSavingsTrend(days = 14) {
   }
   for (const r of stmtGoldenDiffPerDay.all(`${since}T00:00:00`)) { const s = slot(r.day); s.goldenHits = r.hits; s.goldenBytes = r.bytes || 0; }
   return [...byDay.values()].sort((a, b) => (a.day < b.day ? -1 : 1)).map((s) => {
+    s.shapedBytes = Math.max(0, s.shapedBytes);
     const wouldHave = s.deliveredBytes + s.avoidedBytes;
     return {
       ...s,
@@ -977,6 +986,11 @@ const stmtGetSession = db.prepare('SELECT * FROM sessions WHERE id = ?');
 const stmtEndSession = db.prepare("UPDATE sessions SET status = 'ended', ended_at = ? WHERE id = ? AND status = 'active'");
 const stmtListSessions = db.prepare('SELECT * FROM sessions ORDER BY id DESC');
 
+function safeJsonParse(raw, fallback = null) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  try { return JSON.parse(raw); } catch { return fallback; }
+}
+
 function hydrateSession(row) {
   if (!row) return row;
   return {
@@ -985,8 +999,8 @@ function hydrateSession(row) {
     strict_crv_compact: !!row.strict_crv_compact,
     lean: !!row.lean,
     auto_recover: !!row.auto_recover,
-    strict_crv_stores: row.strict_crv_stores ? JSON.parse(row.strict_crv_stores) : null,
-    tags: row.tags ? JSON.parse(row.tags) : [],
+    strict_crv_stores: safeJsonParse(row.strict_crv_stores, null),
+    tags: safeJsonParse(row.tags, []),
     allow_remote: !!row.allow_remote,
   };
 }
@@ -1083,24 +1097,61 @@ const stmtInsertAction = db.prepare(`
   INSERT INTO actions (session_id, type, params_json, params_hash, result_json, result_hash, ok, error, started_at, ended_at, duration_ms, agent_name, origin, error_class, selector_key)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
-const stmtListActions = db.prepare('SELECT * FROM actions WHERE session_id = ? ORDER BY id DESC');
-const stmtListActionsAsc = db.prepare('SELECT * FROM actions WHERE session_id = ? ORDER BY id ASC');
-const stmtListActionsLimit = db.prepare('SELECT * FROM actions WHERE session_id = ? ORDER BY id DESC LIMIT ?');
-const stmtGetActionById = db.prepare('SELECT * FROM actions WHERE id = ?');
+const stmtListActions = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+  WHERE a.session_id = ? ORDER BY a.id DESC
+`);
+const stmtListActionsAsc = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+  WHERE a.session_id = ? ORDER BY a.id ASC
+`);
+const stmtListActionsLimit = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+  WHERE a.session_id = ? ORDER BY a.id DESC LIMIT ?
+`);
+const stmtGetActionById = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+  WHERE a.id = ?
+`);
 
 // Change feed: ids of action rows whose columns were updated AFTER they were logged (delivered bytes, intent).
 // The relay's cached analytics rows re-read exactly these - not "the newest N" - so the cache is exact without
 // scanning the table. takeDirtyActionIds() hands the pending ids over and clears them.
 const dirtyActionIds = new Set();
+let dirtyOverflowed = false;
 const MAX_DIRTY_ACTION_IDS = 10000;
 function markDirtyActionId(id) {
-  if (dirtyActionIds.size >= MAX_DIRTY_ACTION_IDS) dirtyActionIds.clear();
+  if (dirtyActionIds.size >= MAX_DIRTY_ACTION_IDS) {
+    dirtyActionIds.clear();
+    dirtyOverflowed = true;
+    return;
+  }
   dirtyActionIds.add(Number(id));
 }
 export function takeDirtyActionIds() {
   const ids = [...dirtyActionIds];
   dirtyActionIds.clear();
+  dirtyOverflowed = false;
   return ids;
+}
+export function takeDirtyActionState() {
+  const ids = [...dirtyActionIds];
+  const overflowed = dirtyOverflowed;
+  dirtyActionIds.clear();
+  dirtyOverflowed = false;
+  return { ids, overflowed };
 }
 
 const stmtSetActionDelivered = db.prepare('UPDATE actions SET delivered_bytes = ? WHERE id = ?');
@@ -1138,18 +1189,16 @@ export function logAction({ sessionId, type, params, result, ok, error, startedA
 export function listActions(sessionId, { ascending = false } = {}) {
   const rows = (ascending ? stmtListActionsAsc : stmtListActions).all(Number(sessionId));
   return rows.map((r) => {
-    const resultJson = resolveResultJson(r.result_json, r.result_hash);
-    const paramsJson = resolveParamsJson(r.params_json, r.params_hash);
-    return { ...r, params: paramsJson ? JSON.parse(paramsJson) : null, result: resultJson ? JSON.parse(resultJson) : null };
+    const { _params_json: paramsJson, _result_json: resultJson, ...rest } = r;
+    return { ...rest, params: safeJsonParse(paramsJson, null), result: safeJsonParse(resultJson, null) };
   });
 }
 
 export function getActionById(actionId) {
   const row = stmtGetActionById.get(Number(actionId));
   if (!row) throw new Error(`no such action: ${actionId}`);
-  const resultJson = resolveResultJson(row.result_json, row.result_hash);
-  const paramsJson = resolveParamsJson(row.params_json, row.params_hash);
-  return { ...row, params: paramsJson ? JSON.parse(paramsJson) : null, result: resultJson ? JSON.parse(resultJson) : null };
+  const { _params_json: paramsJson, _result_json: resultJson, ...rest } = row;
+  return { ...rest, params: safeJsonParse(paramsJson, null), result: safeJsonParse(resultJson, null) };
 }
 
 // The heaviest rows this table ever holds are a handful of known result
@@ -1174,31 +1223,24 @@ export function listActionsSummary(sessionId, { limit } = {}) {
   const lim = Number.isFinite(limit) && limit > 0 ? Number(limit) : -1;
   const rows = stmtListActionsLimit.all(Number(sessionId), lim);
   return rows.map((r) => {
-    const resultJson = resolveResultJson(r.result_json, r.result_hash);
-    const paramsJson = resolveParamsJson(r.params_json, r.params_hash);
-    const result = resultJson ? JSON.parse(resultJson) : null;
-    const redact = HEAVY_ACTION_RESULT_REDACTORS[r.type];
+    const { _params_json: paramsJson, _result_json: resultJson, ...rest } = r;
+    const result = safeJsonParse(resultJson, null);
+    const redact = HEAVY_ACTION_RESULT_REDACTORS[rest.type];
     return {
-      ...r,
-      params: paramsJson ? JSON.parse(paramsJson) : null,
+      ...rest,
+      params: safeJsonParse(paramsJson, null),
       result: redact ? redact(result) : result,
     };
   });
 }
 
-// Everything the session visualizations (session-viz.mjs) need and nothing they do not: no
-// result body is read or parsed (only its hash, for "did this re-read change"), so building the
-// swimlane / episode tree / state machine for a long session never pays for the multi-KB dumps
-// listActionsSummary has to parse. Oldest-first, and `limit` keeps the NEWEST N rows.
-// `bytes` is the same delivered-bytes estimate the token-report ledger books (COALESCE real
-// delivered_bytes, else the stored result's own length, else result_blobs.byte_length for a
-// deduped one) - computed in SQL from an int column and LENGTH(), so it costs nothing extra to
-// carry: no result body is read into JS just to size it.
 const stmtListActionsForViz = db.prepare(`
-  SELECT a.id, a.session_id, a.type, a.params_json, a.params_hash, a.result_hash, a.ok, a.error,
+  SELECT a.id, a.session_id, a.type, COALESCE(a.params_json, pb.json) AS params_json, a.params_hash, a.result_hash, a.ok, a.error,
          a.started_at, a.ended_at, a.duration_ms, a.agent_name, a.intent, a.intent_source, a.intent_call,
          COALESCE(a.delivered_bytes, LENGTH(a.result_json), rb.byte_length, 0) AS bytes
-  FROM actions a LEFT JOIN result_blobs rb ON a.result_hash = rb.hash
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.result_hash = rb.hash
   WHERE a.session_id = ? ORDER BY a.id DESC LIMIT ?
 `);
 export function listActionsForViz(sessionId, { limit } = {}) {
@@ -1206,12 +1248,7 @@ export function listActionsForViz(sessionId, { limit } = {}) {
   const rows = stmtListActionsForViz.all(Number(sessionId), lim).reverse();
   return rows.map((r) => {
     const { params_json: paramsJson, ...rest } = r;
-    let params = null;
-    try {
-      const json = resolveParamsJson(paramsJson, r.params_hash);
-      params = json ? JSON.parse(json) : null;
-    } catch { /* a damaged params blob just means no target label for this row */ }
-    return { ...rest, params };
+    return { ...rest, params: safeJsonParse(paramsJson, null) };
   });
 }
 
@@ -1377,7 +1414,7 @@ export function findRepeatedActionLoops(sessionId) {
     } else {
       flush();
       const paramsJson = resolveParamsJson(r.params_json, r.params_hash);
-      run = { key, type: r.type, params: paramsJson ? JSON.parse(paramsJson) : null, count: 1, firstAt: r.started_at, lastAt: r.started_at, lastT: t };
+      run = { key, type: r.type, params: safeJsonParse(paramsJson, null), count: 1, firstAt: r.started_at, lastAt: r.started_at, lastT: t };
     }
   }
   flush();
@@ -1433,6 +1470,9 @@ export function findRedundantCalls(sessionId) {
     // internResult) - reuse it directly instead of re-hashing the full
     // result content here. Only a pre-migration row (result_hash NULL,
     // result_json still the full legacy content) falls back to hashing.
+    // Pruned actions have both result_hash and result_json set to NULL; skip them so
+    // they are never hashed to sha256('') and falsely flagged as redundant repeats.
+    if (!r.result_hash && r.result_json == null) continue;
     const hash = r.result_hash || hashResultJson(r.result_json);
     const prev = lastByKey.get(key);
     if (prev && prev.hash === hash) {
@@ -1627,69 +1667,88 @@ export function getSessionTokenTotals() {
   return stmtSessionTokenTotals.all().map((r) => ({
     sessionId: r.sessionId,
     goal: r.goal,
-    tags: r.tagsJson ? JSON.parse(r.tagsJson) : [],
+    tags: safeJsonParse(r.tagsJson, []),
     startedAt: r.startedAt,
     tokenBudget: r.tokenBudget ?? null,
     totalEstTokens: Math.round((r.totalBytes || 0) / CHARS_PER_TOKEN_ESTIMATE),
   }));
 }
 
-// Cross-session - backs GET /analytics ("Friction Analytics", see
-// docs/web-scout-roadmap.md's V7 entry). Every other actions query is
-// session-scoped by design (the evidentiary gate ties evidence to one
-// declared goal); this is the one deliberate exception, since finding a
-// recurring pattern requires looking across every session's own log.
-const stmtListAllActions = db.prepare('SELECT * FROM actions ORDER BY id ASC');
-
-// Parses params_json/result_json per row inside a try/catch, SKIPPING (not
-// throwing on) a malformed row - the earlier version's single JSON.parse
-// failure anywhere in the whole table threw for the ENTIRE call, silently
-// breaking Friction Analytics globally from one bad row in one session's
-// history (the dashboard's own best-effort catch swallowed the error with
-// no visible sign anything was wrong). `skipped` is returned so the caller
-// can surface it instead of pretending nothing happened.
-//
-// Applies the same HEAVY_ACTION_RESULT_REDACTORS as listActionsSummary -
-// Friction Analytics (this function's only caller, via GET /analytics) only
-// ever reasons about type/timing/loop patterns across EVERY session, never
-// result content, so shipping dom.screenshot dataUrls / idb.snapshot store
-// dumps / net.log entries here (previously: every one of them, cross-session,
-// unredacted - confirmed the one dedicated table-wide fetch with zero
-// redaction anywhere in the codebase) was pure waste with no consumer.
-// Same rows, from id >= minId only: lets a caller that already holds the older ones fetch just the new tail.
+const stmtListAllActions = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+  ORDER BY a.id ASC
+`);
+const stmtListAllActionsSlim = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json,
+         CASE WHEN a.type = 'idb.diff' THEN COALESCE(a.result_json, rb.json) ELSE NULL END AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.type = 'idb.diff' AND a.result_json IS NULL AND a.result_hash = rb.hash
+  ORDER BY a.id ASC
+`);
 const stmtCountActions = db.prepare('SELECT COUNT(*) AS n FROM actions');
 export function countActions() { return stmtCountActions.get().n; }
-const stmtListActionsFromId = db.prepare('SELECT * FROM actions WHERE id >= ? ORDER BY id ASC');
-export function listAllActionsFrom(minId) {
-  return hydrateAnalyticsActions(stmtListActionsFromId.all(Number(minId) || 0));
+const stmtListActionsFromId = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+  WHERE a.id >= ? ORDER BY a.id ASC
+`);
+const stmtListActionsFromIdSlim = db.prepare(`
+  SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json,
+         CASE WHEN a.type = 'idb.diff' THEN COALESCE(a.result_json, rb.json) ELSE NULL END AS _result_json
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.type = 'idb.diff' AND a.result_json IS NULL AND a.result_hash = rb.hash
+  WHERE a.id >= ? ORDER BY a.id ASC
+`);
+export function listAllActionsFrom(minId, { slim = false } = {}) {
+  const rows = (slim ? stmtListActionsFromIdSlim : stmtListActionsFromId).all(Number(minId) || 0);
+  return hydrateAnalyticsActions(rows, { slim });
 }
 
 // The same rows for an explicit id list (the change feed above), in id order.
-export function listAllActionsByIds(ids) {
+export function listAllActionsByIds(ids, { slim = false } = {}) {
   const out = [];
   const list = [...new Set((ids ?? []).map(Number).filter(Number.isFinite))];
   for (let i = 0; i < list.length; i += 500) {
     const chunk = list.slice(i, i + 500);
-    out.push(...db.prepare(`SELECT * FROM actions WHERE id IN (${chunk.map(() => '?').join(',')}) ORDER BY id ASC`).all(...chunk));
+    const marks = chunk.map(() => '?').join(',');
+    const sql = slim
+      ? `SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json,
+                CASE WHEN a.type = 'idb.diff' THEN COALESCE(a.result_json, rb.json) ELSE NULL END AS _result_json
+         FROM actions a
+         LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+         LEFT JOIN result_blobs rb ON a.type = 'idb.diff' AND a.result_json IS NULL AND a.result_hash = rb.hash
+         WHERE a.id IN (${marks}) ORDER BY a.id ASC`
+      : `SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+         FROM actions a
+         LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+         LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+         WHERE a.id IN (${marks}) ORDER BY a.id ASC`;
+    out.push(...db.prepare(sql).all(...chunk));
   }
-  return hydrateAnalyticsActions(out);
+  return hydrateAnalyticsActions(out, { slim });
 }
 
-export function listAllActions() {
-  return hydrateAnalyticsActions(stmtListAllActions.all());
+export function listAllActions({ slim = false } = {}) {
+  return hydrateAnalyticsActions((slim ? stmtListAllActionsSlim : stmtListAllActions).all(), { slim });
 }
 
-function hydrateAnalyticsActions(rows) {
+function hydrateAnalyticsActions(rows, { slim = false } = {}) {
   const actions = [];
   let skipped = 0;
   for (const r of rows) {
     try {
-      const resultJson = resolveResultJson(r.result_json, r.result_hash);
-      const paramsJson = resolveParamsJson(r.params_json, r.params_hash);
-      const result = resultJson ? JSON.parse(resultJson) : null;
-      const redact = HEAVY_ACTION_RESULT_REDACTORS[r.type];
+      const { _params_json: paramsJson, _result_json: resultJson, ...rest } = r;
+      const result = (slim && rest.type !== 'idb.diff') ? null : (resultJson ? JSON.parse(resultJson) : null);
+      const redact = HEAVY_ACTION_RESULT_REDACTORS[rest.type];
       actions.push({
-        ...r,
+        ...rest,
         params: paramsJson ? JSON.parse(paramsJson) : null,
         result: redact ? redact(result) : result,
       });
@@ -1698,6 +1757,47 @@ function hydrateAnalyticsActions(rows) {
     }
   }
   return { actions, skipped };
+}
+
+// SQL-side search across sessions/actions without hydrating multi-MB screenshot base64 blobs into JS.
+const stmtSearchActions = db.prepare(`
+  SELECT s.id AS sessionId, s.goal AS sessionGoal, s.status AS sessionStatus,
+         a.id AS actionId, a.type AS type, a.ok AS ok, a.started_at AS startedAt,
+         a.error AS error,
+         COALESCE(a.params_json, pb.json, '') AS paramsText,
+         CASE WHEN a.type = 'dom.screenshot' THEN '' ELSE COALESCE(a.result_json, rb.json, '') END AS resultText
+  FROM actions a
+  JOIN sessions s ON s.id = a.session_id
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  LEFT JOIN result_blobs rb ON a.type != 'dom.screenshot' AND a.result_json IS NULL AND a.result_hash = rb.hash
+  WHERE INSTR(LOWER(a.type), ?) > 0
+     OR INSTR(LOWER(COALESCE(a.error, '')), ?) > 0
+     OR INSTR(LOWER(COALESCE(a.params_json, pb.json, '')), ?) > 0
+     OR (a.type != 'dom.screenshot' AND INSTR(LOWER(COALESCE(a.result_json, rb.json, '')), ?) > 0)
+  ORDER BY s.id DESC, a.id DESC
+  LIMIT ?
+`);
+export function searchActions(query, { limit = 200 } = {}) {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return [];
+  const lim = Math.min(Math.max(Number(limit) || 200, 1), 1000);
+  return stmtSearchActions.all(q, q, q, q, lim).map((r) => {
+    const haystack = [r.type, r.paramsText, r.resultText, r.error].filter(Boolean).join(' ');
+    const idx = haystack.toLowerCase().indexOf(q);
+    const snippet = idx >= 0
+      ? haystack.slice(Math.max(0, idx - 40), idx + q.length + 80)
+      : haystack.slice(0, 120);
+    return {
+      sessionId: r.sessionId,
+      sessionGoal: r.sessionGoal,
+      sessionStatus: r.sessionStatus,
+      actionId: r.actionId,
+      type: r.type,
+      ok: r.ok,
+      startedAt: r.startedAt,
+      snippet,
+    };
+  });
 }
 
 // ---------- state snapshots ----------
@@ -1901,14 +2001,29 @@ const stmtInsertConsole = db.prepare(`
   INSERT INTO console_entries (session_id, agent_name, level, message, message_hash, stack, stack_hash, occurred_at)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 `);
-const stmtListConsole = db.prepare('SELECT * FROM console_entries WHERE session_id = ? ORDER BY id DESC');
-const stmtListConsoleLimit = db.prepare('SELECT * FROM console_entries WHERE session_id = ? ORDER BY id DESC LIMIT ?');
+const stmtListConsole = db.prepare(`
+  SELECT c.*, CASE WHEN c.message = '' AND c.message_hash IS NOT NULL THEN COALESCE(tm.text, c.message) ELSE c.message END AS _message,
+         COALESCE(c.stack, ts.text) AS _stack
+  FROM console_entries c
+  LEFT JOIN text_blobs tm ON c.message = '' AND c.message_hash = tm.hash
+  LEFT JOIN text_blobs ts ON c.stack IS NULL AND c.stack_hash = ts.hash
+  WHERE c.session_id = ? ORDER BY c.id DESC
+`);
+const stmtListConsoleLimit = db.prepare(`
+  SELECT c.*, CASE WHEN c.message = '' AND c.message_hash IS NOT NULL THEN COALESCE(tm.text, c.message) ELSE c.message END AS _message,
+         COALESCE(c.stack, ts.text) AS _stack
+  FROM console_entries c
+  LEFT JOIN text_blobs tm ON c.message = '' AND c.message_hash = tm.hash
+  LEFT JOIN text_blobs ts ON c.stack IS NULL AND c.stack_hash = ts.hash
+  WHERE c.session_id = ? ORDER BY c.id DESC LIMIT ?
+`);
 
 function hydrateConsoleEntry(r) {
+  const { _message, _stack, ...rest } = r;
   return {
-    ...r,
-    message: resolveTextEmptySentinel(r.message, r.message_hash),
-    stack: resolveTextNullSentinel(r.stack, r.stack_hash),
+    ...rest,
+    message: _message !== undefined ? _message : resolveTextEmptySentinel(rest.message, rest.message_hash),
+    stack: _stack !== undefined ? _stack : resolveTextNullSentinel(rest.stack, rest.stack_hash),
   };
 }
 
@@ -1928,28 +2043,55 @@ export function listConsoleEntries(sessionId, { limit } = {}) {
   return rows.map(hydrateConsoleEntry);
 }
 
-const stmtListFailedConsole = db.prepare("SELECT id, session_id, level, message, message_hash, occurred_at FROM console_entries WHERE level IN ('error','uncaught','unhandledrejection') ORDER BY id ASC");
-const stmtListFailedConsoleForSession = db.prepare("SELECT id, session_id, level, message, message_hash, occurred_at FROM console_entries WHERE session_id = ? AND level IN ('error','uncaught','unhandledrejection') ORDER BY id ASC");
+const stmtListFailedConsole = db.prepare(`
+  SELECT c.id, c.session_id, c.level,
+         CASE WHEN c.message = '' AND c.message_hash IS NOT NULL THEN COALESCE(tm.text, c.message) ELSE c.message END AS message,
+         c.message_hash, c.occurred_at
+  FROM console_entries c
+  LEFT JOIN text_blobs tm ON c.message = '' AND c.message_hash = tm.hash
+  WHERE c.level IN ('error','uncaught','unhandledrejection') ORDER BY c.id ASC
+`);
+const stmtListFailedConsoleForSession = db.prepare(`
+  SELECT c.id, c.session_id, c.level,
+         CASE WHEN c.message = '' AND c.message_hash IS NOT NULL THEN COALESCE(tm.text, c.message) ELSE c.message END AS message,
+         c.message_hash, c.occurred_at
+  FROM console_entries c
+  LEFT JOIN text_blobs tm ON c.message = '' AND c.message_hash = tm.hash
+  WHERE c.session_id = ? AND c.level IN ('error','uncaught','unhandledrejection') ORDER BY c.id ASC
+`);
 export function listFailedConsoleEntries() {
-  return stmtListFailedConsole.all().map((r) => ({ ...r, message: resolveTextEmptySentinel(r.message, r.message_hash) }));
+  return stmtListFailedConsole.all();
 }
 export function listFailedConsoleEntriesForSession(sessionId) {
-  return stmtListFailedConsoleForSession.all(Number(sessionId)).map((r) => ({ ...r, message: resolveTextEmptySentinel(r.message, r.message_hash) }));
+  return stmtListFailedConsoleForSession.all(Number(sessionId));
 }
 
 const stmtInsertNet = db.prepare(`
   INSERT INTO net_entries (session_id, agent_name, via, method, url, url_hash, status, error, started_at, ended_at, occurred_at, body_preview_hash, body_truncated)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
-const stmtListNet = db.prepare('SELECT * FROM net_entries WHERE session_id = ? ORDER BY id DESC');
-const stmtListNetLimit = db.prepare('SELECT * FROM net_entries WHERE session_id = ? ORDER BY id DESC LIMIT ?');
+const stmtListNet = db.prepare(`
+  SELECT n.*, COALESCE(n.url, tu.text) AS _url, tb.text AS _body_preview
+  FROM net_entries n
+  LEFT JOIN text_blobs tu ON n.url IS NULL AND n.url_hash = tu.hash
+  LEFT JOIN text_blobs tb ON n.body_preview_hash IS NOT NULL AND n.body_preview_hash = tb.hash
+  WHERE n.session_id = ? ORDER BY n.id DESC
+`);
+const stmtListNetLimit = db.prepare(`
+  SELECT n.*, COALESCE(n.url, tu.text) AS _url, tb.text AS _body_preview
+  FROM net_entries n
+  LEFT JOIN text_blobs tu ON n.url IS NULL AND n.url_hash = tu.hash
+  LEFT JOIN text_blobs tb ON n.body_preview_hash IS NOT NULL AND n.body_preview_hash = tb.hash
+  WHERE n.session_id = ? ORDER BY n.id DESC LIMIT ?
+`);
 
 function hydrateNetEntry(r) {
+  const { _url, _body_preview, ...rest } = r;
   return {
-    ...r,
-    url: resolveTextNullSentinel(r.url, r.url_hash),
-    bodyPreview: r.body_preview_hash ? (stmtGetTextBlob.get(r.body_preview_hash)?.text ?? null) : null,
-    bodyTruncated: !!r.body_truncated,
+    ...rest,
+    url: _url !== undefined ? _url : resolveTextNullSentinel(rest.url, rest.url_hash),
+    bodyPreview: _body_preview !== undefined ? (_body_preview ?? null) : (rest.body_preview_hash ? (stmtGetTextBlob.get(rest.body_preview_hash)?.text ?? null) : null),
+    bodyTruncated: !!rest.body_truncated,
   };
 }
 
@@ -1969,13 +2111,23 @@ export function listNetEntries(sessionId, { limit } = {}) {
   return rows.map(hydrateNetEntry);
 }
 
-const stmtListFailedNet = db.prepare('SELECT id, session_id, method, url, url_hash, status, error, started_at, ended_at FROM net_entries WHERE (status IS NOT NULL AND status >= 400) OR error IS NOT NULL ORDER BY id ASC');
-const stmtListFailedNetForSession = db.prepare('SELECT id, session_id, method, url, url_hash, status, error, started_at, ended_at FROM net_entries WHERE session_id = ? AND ((status IS NOT NULL AND status >= 400) OR error IS NOT NULL) ORDER BY id ASC');
+const stmtListFailedNet = db.prepare(`
+  SELECT n.id, n.session_id, n.method, COALESCE(n.url, tu.text) AS url, n.url_hash, n.status, n.error, n.started_at, n.ended_at
+  FROM net_entries n
+  LEFT JOIN text_blobs tu ON n.url IS NULL AND n.url_hash = tu.hash
+  WHERE (n.status IS NOT NULL AND n.status >= 400) OR n.error IS NOT NULL ORDER BY n.id ASC
+`);
+const stmtListFailedNetForSession = db.prepare(`
+  SELECT n.id, n.session_id, n.method, COALESCE(n.url, tu.text) AS url, n.url_hash, n.status, n.error, n.started_at, n.ended_at
+  FROM net_entries n
+  LEFT JOIN text_blobs tu ON n.url IS NULL AND n.url_hash = tu.hash
+  WHERE n.session_id = ? AND ((n.status IS NOT NULL AND n.status >= 400) OR n.error IS NOT NULL) ORDER BY n.id ASC
+`);
 export function listFailedNetEntries() {
-  return stmtListFailedNet.all().map((r) => ({ ...r, url: resolveTextNullSentinel(r.url, r.url_hash) }));
+  return stmtListFailedNet.all();
 }
 export function listFailedNetEntriesForSession(sessionId) {
-  return stmtListFailedNetForSession.all(Number(sessionId)).map((r) => ({ ...r, url: resolveTextNullSentinel(r.url, r.url_hash) }));
+  return stmtListFailedNetForSession.all(Number(sessionId));
 }
 
 // ---------- macros (record/replay) ----------
@@ -2060,10 +2212,10 @@ export function getStepBlobDedupSavings() {
 // on-disk storage/step-blob volume is smaller.
 function hydrateMacro(row) {
   if (!row) return row;
-  const parsed = JSON.parse(row.steps_json);
-  const stored = parsed.length && typeof parsed[0] === 'string'
-    ? parsed.map((hash) => JSON.parse(stmtGetStepBlob.get(hash)?.json ?? 'null'))
-    : parsed;
+  const parsed = safeJsonParse(row.steps_json, []);
+  const stored = Array.isArray(parsed) && parsed.length && typeof parsed[0] === 'string'
+    ? parsed.map((hash) => safeJsonParse(stmtGetStepBlob.get(hash)?.json, null)).filter(Boolean)
+    : (Array.isArray(parsed) ? parsed : []);
   return { ...row, steps: expandTemplateSteps(stored) };
 }
 
@@ -2324,13 +2476,18 @@ backfillSelectorKeys();
 db.exec(`
 CREATE INDEX IF NOT EXISTS idx_actions_started_at ON actions(started_at);
 CREATE INDEX IF NOT EXISTS idx_actions_ok_id ON actions(ok, id);
+CREATE INDEX IF NOT EXISTS idx_actions_result_hash ON actions(result_hash) WHERE result_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_actions_params_hash ON actions(params_hash) WHERE params_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_state_snapshots_content_hash ON state_snapshots(content_hash) WHERE served_from_snapshot_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_state_snapshots_content_hash_all ON state_snapshots(content_hash);
 CREATE INDEX IF NOT EXISTS idx_state_snapshots_golden ON state_snapshots(golden_name, id);
 CREATE INDEX IF NOT EXISTS idx_state_snapshots_served ON state_snapshots(served_from_snapshot_id) WHERE served_from_snapshot_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_state_snapshots_action ON state_snapshots(action_id) WHERE action_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_state_diffs_pair ON state_diffs(snapshot_from_id, snapshot_to_id);
+CREATE INDEX IF NOT EXISTS idx_state_diffs_diff_hash ON state_diffs(diff_hash) WHERE diff_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_state_diffs_served ON state_diffs(served_from_diff_id, computed_at) WHERE served_from_diff_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_state_diffs_action ON state_diffs(action_id) WHERE action_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_verity_runs_result_hash ON verity_runs(result_hash) WHERE result_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_qa_log_action ON qa_log(action_id) WHERE action_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_savings_daily_key ON savings_daily(key, day);
 CREATE INDEX IF NOT EXISTS idx_savings_snapshots_kind ON savings_snapshots(kind, day);
@@ -2339,16 +2496,18 @@ CREATE INDEX IF NOT EXISTS idx_net_failed ON net_entries(session_id, id) WHERE (
 `);
 
 // Lean metadata queries for hot-path checks (never hydrate heavy result_json blobs).
-const stmtSessionActionMetaAsc = db.prepare('SELECT id, session_id, type, params_json, params_hash, ok, error, started_at, ended_at, duration_ms, agent_name, origin, error_class, selector_key FROM actions WHERE session_id = ? ORDER BY id ASC');
+const stmtSessionActionMetaAsc = db.prepare(`
+  SELECT a.id, a.session_id, a.type, COALESCE(a.params_json, pb.json) AS params_json, a.params_hash, a.ok, a.error,
+         a.started_at, a.ended_at, a.duration_ms, a.agent_name, a.origin, a.error_class, a.selector_key
+  FROM actions a
+  LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+  WHERE a.session_id = ? ORDER BY a.id ASC
+`);
 export function listSessionActionMeta(sessionId) {
-  return stmtSessionActionMetaAsc.all(Number(sessionId)).map((r) => {
-    let params = null;
-    try {
-      const json = resolveParamsJson(r.params_json, r.params_hash);
-      params = json ? JSON.parse(json) : null;
-    } catch { /* ignore malformed params */ }
-    return { ...r, params };
-  });
+  return stmtSessionActionMetaAsc.all(Number(sessionId)).map((r) => ({
+    ...r,
+    params: safeJsonParse(r.params_json, null),
+  }));
 }
 
 export function listActionsByTypes(types, { limit = 300 } = {}) {
@@ -2356,11 +2515,16 @@ export function listActionsByTypes(types, { limit = 300 } = {}) {
   if (!list.length) return [];
   const marks = list.map(() => '?').join(',');
   const lim = Number.isFinite(limit) && limit > 0 ? Number(limit) : 300;
-  const rows = db.prepare(`SELECT * FROM actions WHERE type IN (${marks}) ORDER BY id DESC LIMIT ?`).all(...list, lim);
+  const rows = db.prepare(`
+    SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
+    FROM actions a
+    LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
+    LEFT JOIN result_blobs rb ON a.result_json IS NULL AND a.result_hash = rb.hash
+    WHERE a.type IN (${marks}) ORDER BY a.id DESC LIMIT ?
+  `).all(...list, lim);
   return rows.map((r) => {
-    const resultJson = resolveResultJson(r.result_json, r.result_hash);
-    const paramsJson = resolveParamsJson(r.params_json, r.params_hash);
-    return { ...r, params: paramsJson ? JSON.parse(paramsJson) : null, result: resultJson ? JSON.parse(resultJson) : null };
+    const { _params_json: paramsJson, _result_json: resultJson, ...rest } = r;
+    return { ...rest, params: safeJsonParse(paramsJson, null), result: safeJsonParse(resultJson, null) };
   });
 }
 
@@ -2471,7 +2635,7 @@ CREATE INDEX IF NOT EXISTS idx_session_notices_session ON session_notices(sessio
 const stmtInsertNotice = db.prepare('INSERT INTO session_notices (session_id, at, kind, level, message, key, next_json) VALUES (?, ?, ?, ?, ?, ?, ?)');
 const stmtNoticesBySession = db.prepare('SELECT * FROM session_notices WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?');
 const stmtNoticesAll = db.prepare('SELECT * FROM session_notices WHERE id > ? ORDER BY id ASC LIMIT ?');
-const hydrateNotice = (r) => ({ id: r.id, sessionId: r.session_id, at: r.at, kind: r.kind, level: r.level, message: r.message, ...(r.key ? { key: r.key } : {}), next: r.next_json ? JSON.parse(r.next_json) : [] });
+const hydrateNotice = (r) => ({ id: r.id, sessionId: r.session_id, at: r.at, kind: r.kind, level: r.level, message: r.message, ...(r.key ? { key: r.key } : {}), next: safeJsonParse(r.next_json, []) });
 
 export function saveNotice(sessionId, notice) {
   const info = stmtInsertNotice.run(Number(sessionId), new Date().toISOString(), notice.kind, notice.level || 'info', notice.message, notice.key ?? null, notice.next?.length ? JSON.stringify(notice.next) : null);
@@ -2598,7 +2762,8 @@ export function pruneOldResults({ days, dryRun = true } = {}) {
     const ids = rows.map((r) => r.id);
     for (let i = 0; i < ids.length; i += 500) {
       const chunk = ids.slice(i, i + 500);
-      db.prepare(`UPDATE actions SET result_json = NULL, result_hash = NULL WHERE id IN (${chunk.map(() => '?').join(',')})`).run(...chunk);
+      // Preserve historical token/byte accounting in delivered_bytes BEFORE nulling result_json/result_hash.
+      db.prepare(`UPDATE actions SET delivered_bytes = COALESCE(delivered_bytes, LENGTH(result_json), (SELECT byte_length FROM result_blobs WHERE hash = actions.result_hash), 0), result_json = NULL, result_hash = NULL WHERE id IN (${chunk.map(() => '?').join(',')})`).run(...chunk);
     }
     gcUnreferencedBlobs();
     return summary;

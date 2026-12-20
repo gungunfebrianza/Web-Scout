@@ -114,19 +114,31 @@ async function reapProfile(profile) {
   return stray.length;
 }
 
-const openSocket = (url) => new Promise((resolve, reject) => {
+const openSocket = (url, timeoutMs = 10000) => new Promise((resolve, reject) => {
   const ws = new WebSocket(url);
-  ws.onopen = () => resolve(ws);
-  ws.onerror = () => reject(new Error('CDP websocket failed'));
+  let settled = false;
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    try { ws.close(); } catch { /* ignore */ }
+    reject(new Error(`CDP websocket connect timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  ws.onopen = () => { if (settled) return; settled = true; clearTimeout(timer); resolve(ws); };
+  ws.onerror = () => { if (settled) return; settled = true; clearTimeout(timer); reject(new Error('CDP websocket failed')); };
 });
 
 // { call, evaluate, errors } over one page target's websocket.
+const MAX_CDP_ERRORS = 500;
 async function wireSession(ws) {
   let id = 0;
   const pending = new Map();
   const errors = [];
+  const pushError = (msg) => {
+    if (errors.length >= MAX_CDP_ERRORS) errors.shift();
+    errors.push(msg);
+  };
   const rejectAll = (reason) => {
-    for (const [, p] of pending) p.reject(new Error(reason));
+    for (const [, p] of pending) { clearTimeout(p.timer); p.reject(new Error(reason)); }
     pending.clear();
   };
   ws.onclose = () => rejectAll('CDP websocket closed');
@@ -134,15 +146,26 @@ async function wireSession(ws) {
   ws.onmessage = (e) => {
     let m;
     try { m = JSON.parse(e.data); } catch { return; }
-    if (m.id && pending.has(m.id)) { pending.get(m.id).resolve(m); pending.delete(m.id); }
-    if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
-    if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') errors.push(`console.error: ${m.params.args.map((a) => a.value ?? a.description).join(' ')}`);
+    if (m.id && pending.has(m.id)) {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      clearTimeout(p.timer);
+      if (m.error) p.reject(new Error(`CDP error ${m.error.code ?? ''}: ${m.error.message ?? JSON.stringify(m.error)}`.trim()));
+      else p.resolve(m);
+    }
+    if (m.method === 'Runtime.exceptionThrown') pushError(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
+    if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') pushError(`console.error: ${m.params.args.map((a) => a.value ?? a.description).join(' ')}`);
   };
-  const call = (method, params = {}) => new Promise((resolve, reject) => {
+  const call = (method, params = {}, timeoutMs = 30000) => new Promise((resolve, reject) => {
     if (ws.readyState !== WebSocket.OPEN) { reject(new Error(`CDP websocket not open (${method})`)); return; }
     const i = (id += 1);
-    pending.set(i, { resolve, reject });
-    try { ws.send(JSON.stringify({ id: i, method, params })); } catch (err) { pending.delete(i); reject(err); }
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      if (!pending.has(i)) return;
+      pending.delete(i);
+      reject(new Error(`CDP call timed out after ${timeoutMs}ms (${method})`));
+    }, timeoutMs) : null;
+    pending.set(i, { resolve, reject, timer });
+    try { ws.send(JSON.stringify({ id: i, method, params })); } catch (err) { clearTimeout(timer); pending.delete(i); reject(err); }
   });
   const evaluate = async (expression) => (await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result?.result?.value;
   await call('Runtime.enable');
@@ -188,16 +211,18 @@ async function ensureSharedBrowser(browserPath) {
     sweepQuietly();
     const port = await freePort();
     const profile = createScratchDir('webscout-browser-profile-');
+    let spawnedJob = null;
     try {
       const args = ['--headless=new', '--disable-gpu', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, ...SLIM_FLAGS, '--window-size=1500,1400', 'about:blank'];
       const job = await spawnInJob(browserPath, args, {
         ownerPid: 0, cpuPct: browserLimits().cpuPct, maxMs: envNum('WEBSCOUT_SHARED_MAX_MS', 4 * 60 * 60 * 1000),
         idlePort: port, idleMs: envNum('WEBSCOUT_SHARED_IDLE_MS', 5 * 60 * 1000), detachHost: true,
       });
+      spawnedJob = job;
       setOwner(profile, job.hostPid); // the sweep reclaims the profile once the host is gone
       let version = null;
       for (let i = 0; i < 75 && !version; i += 1) { version = await cdpVersion(port); if (!version) await sleep(200); }
-      if (!version) { killPids([job.hostPid]); throw new Error('shared browser never exposed CDP'); }
+      if (!version) { killPids([job.hostPid]); spawnedJob = null; throw new Error('shared browser never exposed CDP'); }
       const state = { port, hostPid: job.hostPid, profile, startedAt: new Date().toISOString() };
       const stateFile = SHARED_STATE_FILE();
       const tmpState = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
@@ -206,6 +231,7 @@ async function ensureSharedBrowser(browserPath) {
       browserLedger({ ev: 'launch', mode: 'shared-host', profile: path.basename(profile) });
       return { ...state, version };
     } catch (err) {
+      if (spawnedJob?.hostPid) { try { killPids([spawnedJob.hostPid]); } catch { /* ignore */ } }
       try { fs.rmSync(profile, { recursive: true, force: true }); } catch { /* sweep will reclaim */ }
       throw err;
     }
@@ -411,10 +437,14 @@ export async function launchTab(url, { headless = false } = {}) {
     const maxLifetimeMs = envNum('WEBSCOUT_CRV_HEADLESS_MAX_MS', 2 * 60 * 60 * 1000);
     try {
       const job = await spawnInJob(browserPath, [...args, url], { ownerPid: 0, cpuPct: browserLimits().cpuPct, maxMs: maxLifetimeMs, detachHost: true });
+      try { setOwner(profile, job.hostPid); } catch { /* best-effort marker */ }
       return { pid: job.pid, hostPid: job.hostPid, profile, browserPath, maxLifetimeMs };
     } catch (err) { warn(`job object unavailable for the headless tab (${err.message}); it will run until killed`); }
   }
   const child = spawn(browserPath, [...args, url], { stdio: 'ignore', detached: true, windowsHide: true });
+  if (headless && child.pid) {
+    try { setOwner(profile, child.pid); } catch { /* best-effort marker */ }
+  }
   child.unref();
   return { pid: child.pid, profile, browserPath };
 }

@@ -58,7 +58,7 @@ static class WebscoutJobHost {
   static string Arg(string[] a, string name) { for (int i = 0; i + 1 < a.Length; i++) if (a[i] == name) return a[i + 1]; return null; }
   static long Num(string[] a, string name) { string v = Arg(a, name); long n; return v != null && long.TryParse(v, out n) ? n : 0; }
   static string B64(string v) { return v == null ? null : Encoding.UTF8.GetString(Convert.FromBase64String(v)); }
-  static string Esc(string s) { return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\""); }
+  static string Esc(string s) { return (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t"); }
   static void WriteFile(string file, string text) { if (file == null) return; try { File.WriteAllText(file + ".tmp", text); if (File.Exists(file)) File.Delete(file); File.Move(file + ".tmp", file); } catch { } }
 
   // A real page is open when any target's url is http(s) or file; an idle shared browser has only about:blank.
@@ -66,7 +66,7 @@ static class WebscoutJobHost {
   static bool Busy(long port) {
     try {
       var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/json/list");
-      req.Timeout = 3000; req.Proxy = null;
+      req.Timeout = 3000; req.ReadWriteTimeout = 3000; req.Proxy = null;
       using (var res = req.GetResponse()) using (var r = new StreamReader(res.GetResponseStream())) return RealPage.IsMatch(r.ReadToEnd());
     } catch { return false; }
   }
@@ -91,43 +91,48 @@ static class WebscoutJobHost {
     if (!AssignProcessToJobObject(job, GetCurrentProcess())) { WriteFile(pidFile, "{\"error\":\"AssignProcessToJobObject failed: " + Marshal.GetLastWin32Error() + "\"}"); return 4; }
 
     Process owned = null;
-    if (owner > 0) { try { owned = Process.GetProcessById((int)owner); } catch { WriteFile(pidFile, "{\"error\":\"owner already exited\"}"); return 5; } }
-
-    Process browser;
+    Process browser = null;
     try {
-      var psi = new ProcessStartInfo(exe, args);
-      psi.UseShellExecute = false; psi.CreateNoWindow = true;
-      browser = Process.Start(psi);
-    } catch (Exception e) { WriteFile(pidFile, "{\"error\":\"start failed: " + Esc(e.Message) + "\"}"); return 6; }
-    WriteFile(pidFile, "{\"pid\":" + browser.Id + ",\"host\":" + Process.GetCurrentProcess().Id + ",\"cpuCapped\":" + (capped ? "true" : "false") + "}");
+      if (owner > 0) { try { owned = Process.GetProcessById((int)owner); } catch { WriteFile(pidFile, "{\"error\":\"owner already exited\"}"); return 5; } }
 
-    // The launched msedge.exe is a trampoline: it exits within a second and the real browser runs as
-    // a separate process tree whose parent is gone. So "the browser is gone" means the job holds no
-    // process but this host - never "the launched pid exited".
-    var started = DateTime.UtcNow; var lastBusy = started; var lastPoll = started;
-    string reason = null;
-    while (reason == null) {
-      System.Threading.Thread.Sleep(500);
-      Accounting live;
-      if (QueryInformationJobObject(job, 1, out live, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero) && live.ActiveProcesses <= 1) { reason = "browser-exited"; break; }
-      var now = DateTime.UtcNow;
-      if (owned != null && owned.HasExited) reason = "owner-exited";
-      else if (maxMs > 0 && (now - started).TotalMilliseconds > maxMs) reason = "max-lifetime";
-      else if (idlePort > 0 && (now - lastPoll).TotalMilliseconds >= 10000) {
-        lastPoll = now;
-        if (Busy(idlePort)) lastBusy = now;
-        else if ((now - lastBusy).TotalMilliseconds > idleMs) reason = "idle";
+      try {
+        var psi = new ProcessStartInfo(exe, args);
+        psi.UseShellExecute = false; psi.CreateNoWindow = true;
+        browser = Process.Start(psi);
+      } catch (Exception e) { WriteFile(pidFile, "{\"error\":\"start failed: " + Esc(e.Message) + "\"}"); return 6; }
+      WriteFile(pidFile, "{\"pid\":" + browser.Id + ",\"host\":" + Process.GetCurrentProcess().Id + ",\"cpuCapped\":" + (capped ? "true" : "false") + "}");
+
+      // The launched msedge.exe is a trampoline: it exits within a second and the real browser runs as
+      // a separate process tree whose parent is gone. So "the browser is gone" means the job holds no
+      // process but this host - never "the launched pid exited".
+      var started = DateTime.UtcNow; var lastBusy = started; var lastPoll = started;
+      string reason = null;
+      while (reason == null) {
+        System.Threading.Thread.Sleep(500);
+        Accounting live;
+        if (QueryInformationJobObject(job, 1, out live, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero) && live.ActiveProcesses <= 1) { reason = "browser-exited"; break; }
+        var now = DateTime.UtcNow;
+        if (owned != null && owned.HasExited) reason = "owner-exited";
+        else if (maxMs > 0 && (now - started).TotalMilliseconds > maxMs) reason = "max-lifetime";
+        else if (idlePort > 0 && (now - lastPoll).TotalMilliseconds >= 10000) {
+          lastPoll = now;
+          if (Busy(idlePort)) lastBusy = now;
+          else if ((now - lastBusy).TotalMilliseconds > idleMs) reason = "idle";
+        }
       }
+      Accounting acc;
+      uint alive = 0; double cpuSeconds = 0; uint total = 0;
+      if (QueryInformationJobObject(job, 1, out acc, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) {
+        alive = acc.ActiveProcesses > 0 ? acc.ActiveProcesses - 1 : 0; // minus this host
+        cpuSeconds = (acc.TotalUserTime + acc.TotalKernelTime) / 1e7;
+        total = acc.TotalProcesses;
+      }
+      WriteFile(reportFile, "{\"reason\":\"" + reason + "\",\"stragglers\":" + alive + ",\"totalProcesses\":" + total + ",\"cpuSeconds\":" + cpuSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\"ms\":" + (long)(DateTime.UtcNow - started).TotalMilliseconds + "}");
+      return 0; // the job handle closes with this process: KILL_ON_JOB_CLOSE takes every straggler with it
+    } finally {
+      if (browser != null) browser.Dispose();
+      if (owned != null) owned.Dispose();
     }
-    Accounting acc;
-    uint alive = 0; double cpuSeconds = 0; uint total = 0;
-    if (QueryInformationJobObject(job, 1, out acc, Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero)) {
-      alive = acc.ActiveProcesses > 0 ? acc.ActiveProcesses - 1 : 0; // minus this host
-      cpuSeconds = (acc.TotalUserTime + acc.TotalKernelTime) / 1e7;
-      total = acc.TotalProcesses;
-    }
-    WriteFile(reportFile, "{\"reason\":\"" + reason + "\",\"stragglers\":" + alive + ",\"totalProcesses\":" + total + ",\"cpuSeconds\":" + cpuSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + ",\"ms\":" + (long)(DateTime.UtcNow - started).TotalMilliseconds + "}");
-    return 0; // the job handle closes with this process: KILL_ON_JOB_CLOSE takes every straggler with it
   }
 }
 `;
@@ -188,13 +193,18 @@ export function quoteWinArg(arg) {
 }
 
 // Reports nobody read (the owner was killed, or a shared host) and superseded host builds.
+let lastPruneAt = 0;
 function pruneHostDir(dir, currentExe) {
+  const now = Date.now();
+  if (now - lastPruneAt < 5 * 60 * 1000) return;
+  lastPruneAt = now;
   let names = [];
   try { names = fs.readdirSync(dir); } catch { return; }
-  const now = Date.now();
   for (const name of names) {
     const full = path.join(dir, name);
-    const stale = /^run-.*\.json$/.test(name) ? 60 * 60 * 1000 : (/^webscout-jobhost-.*\.exe$/.test(name) && full !== currentExe) ? 24 * 60 * 60 * 1000 : 0;
+    const stale = /^run-.*\.(json|tmp)$/.test(name) || /^jobhost-.*\.cs$/.test(name)
+      ? 60 * 60 * 1000
+      : (/^webscout-jobhost-.*\.exe$/.test(name) && full !== currentExe) ? 24 * 60 * 60 * 1000 : 0;
     if (!stale) continue;
     try { if (now - fs.statSync(full).mtimeMs > stale) fs.rmSync(full, { force: true }); } catch { /* in use or gone */ }
   }
@@ -232,7 +242,12 @@ export async function spawnInJob(exe, args, { ownerPid = process.pid, cpuPct = 0
     const info = readJson(pidFile);
     if (info) {
       try { fs.rmSync(pidFile, { force: true }); } catch { /* temp */ }
-      if (info.error) throw new Error(`job host: ${info.error}`);
+      if (info.error) {
+        try { host.kill(); } catch { /* gone */ }
+        try { host.unref(); } catch { /* ignore */ }
+        try { fs.rmSync(reportFile, { force: true }); } catch { /* temp */ }
+        throw new Error(`job host: ${info.error}`);
+      }
       return {
         host, pid: info.pid, hostPid: info.host, cpuCapped: !!info.cpuCapped,
         exited: () => hostExited,
@@ -243,5 +258,8 @@ export async function spawnInJob(exe, args, { ownerPid = process.pid, cpuPct = 0
     await sleep(100);
   }
   try { host.kill(); } catch { /* gone */ }
+  try { host.unref(); } catch { /* ignore */ }
+  try { fs.rmSync(pidFile, { force: true }); } catch { /* temp */ }
+  try { fs.rmSync(reportFile, { force: true }); } catch { /* temp */ }
   throw new Error('job host never reported the browser pid');
 }

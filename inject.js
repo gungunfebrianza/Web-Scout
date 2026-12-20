@@ -39,7 +39,7 @@
   const loadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   // Hash of this file, sent on connect so the relay can tell a tab still running
   // an older inject.js from the one on disk. Restamp with `node build-id.mjs --stamp`.
-  const AGENT_BUILD = '3d64bb076d7f';
+  const AGENT_BUILD = 'd9330432f59a';
   // Sent once per connect (same lifecycle as loadId - a real navigation only, never
   // an in-page reconnect) so the relay can pin a session to the origin it was started
   // against and warn/refuse when a later command targets a DIFFERENT origin under the
@@ -50,7 +50,12 @@
   const RELAY_URL = agentName
     ? `ws://127.0.0.1:${port}/agent?name=${encodeURIComponent(agentName)}&loadId=${loadId}&build=${AGENT_BUILD}${originParam}`
     : `ws://127.0.0.1:${port}/agent?loadId=${loadId}&build=${AGENT_BUILD}${originParam}`;
-  const DB_NAME = 'AgentCapitalOS';
+  // Target IndexedDB name: override via ?webscout_db=NAME (persisted in localStorage) for arbitrary web apps.
+  const dbParam = params.get('webscout_db');
+  if (dbParam) { try { localStorage.setItem('webscout_db', dbParam); } catch { /* opaque origin */ } }
+  let savedDb = null;
+  try { savedDb = localStorage.getItem('webscout_db'); } catch { /* opaque origin */ }
+  const DB_NAME = dbParam || savedDb || 'AgentCapitalOS';
 
   console.warn('[web-scout] ACTIVE - full DOM/IndexedDB/network access is exposed to a local relay. Never leave this on for a real session.');
 
@@ -102,10 +107,24 @@
   const MAX_PENDING_EVENTS = 1000;
   const pendingConsole = [];
   const pendingNet = [];
+  let flushTimer = null;
+
+  function scheduleFlush() {
+    if (flushTimer !== null) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushQueue('console', pendingConsole);
+      flushQueue('net', pendingNet);
+      if ((pendingConsole.length || pendingNet.length) && ws && ws.readyState === WebSocket.OPEN) {
+        scheduleFlush();
+      }
+    }, 250);
+  }
 
   function queueEvent(queue, entry) {
     queue.push(entry);
     if (queue.length > MAX_PENDING_EVENTS) queue.shift();
+    scheduleFlush();
   }
 
   const MAX_WS_BUFFERED = 4 * 1024 * 1024;
@@ -121,11 +140,6 @@
       }
     }
   }
-
-  setInterval(() => {
-    flushQueue('console', pendingConsole);
-    flushQueue('net', pendingNet);
-  }, 250);
 
   // ---------- Network capture (installed immediately on activation; only
   // covers requests made from this point forward - anything before
@@ -172,8 +186,8 @@
 
   // Bounded preview reader: reads at most NET_BODY_CAPTURE_LIMIT chars from a cloned
   // ReadableStream and cancels it so streaming/SSE responses never hang and multi-MB
-  // payloads are never buffered in full.
-  async function readBoundedPreview(res) {
+  // payloads are never buffered in full. Timed out after `timeoutMs` so slow/open streams never leak readers.
+  async function readBoundedPreview(res, timeoutMs = 3000) {
     const cloned = res.clone();
     if (!cloned.body || typeof cloned.body.getReader !== 'function') {
       const text = await cloned.text();
@@ -183,8 +197,13 @@
     const decoder = new TextDecoder();
     let out = '';
     let truncated = false;
+    let timedOut = false;
+    const deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      try { reader.cancel(); } catch { /* ignore */ }
+    }, timeoutMs);
     try {
-      while (out.length <= NET_BODY_CAPTURE_LIMIT) {
+      while (out.length <= NET_BODY_CAPTURE_LIMIT && !timedOut) {
         const { done, value } = await reader.read();
         if (done) break;
         out += decoder.decode(value, { stream: true });
@@ -194,13 +213,15 @@
           break;
         }
       }
-      if (!truncated) out += decoder.decode();
+      if (!truncated && !timedOut) out += decoder.decode();
     } finally {
+      clearTimeout(deadlineTimer);
       try { reader.releaseLock(); } catch { /* ignore */ }
     }
-    return { bodyPreview: out.slice(0, NET_BODY_CAPTURE_LIMIT), bodyTruncated: truncated || out.length > NET_BODY_CAPTURE_LIMIT };
+    return { bodyPreview: out.slice(0, NET_BODY_CAPTURE_LIMIT), bodyTruncated: truncated || timedOut || out.length > NET_BODY_CAPTURE_LIMIT };
   }
 
+  const isTextLikeContentType = (ct) => !ct || /json|text\/|xml|javascript|problem\+/i.test(ct);
   const realFetch = window.fetch.bind(window);
   window.fetch = async function webScoutFetch(input, init) {
     const url = typeof input === 'string' ? input : (input instanceof URL ? input.href : (input?.url ?? (input != null ? String(input) : undefined)));
@@ -215,11 +236,13 @@
     }
     const entry = { via: 'fetch', method, url, status: res.status, startedAt, endedAt: new Date().toISOString() };
     const ct = (res.headers?.get?.('content-type') || '').toLowerCase();
-    const isStream = ct.includes('text/event-stream');
-    if (urlMatchesCaptureFilter(url)) {
+    const isStream = ct.includes('text/event-stream') || ct.includes('x-ndjson');
+    const autoErrorBody = res.status >= 400 && !isStream && isTextLikeContentType(ct);
+    const shouldCapture = urlMatchesCaptureFilter(url) || autoErrorBody;
+    if (shouldCapture) {
       if (isStream) {
-        // Never block streaming responses: capture first 4KB chunk asynchronously in background.
-        readBoundedPreview(res).then(({ bodyPreview, bodyTruncated }) => {
+        // Never block streaming responses: capture first 4KB chunk asynchronously with a 3s timeout.
+        readBoundedPreview(res, 3000).then(({ bodyPreview, bodyTruncated }) => {
           entry.bodyPreview = bodyPreview;
           entry.bodyTruncated = bodyTruncated;
           safeRecordNet(entry);
@@ -229,7 +252,7 @@
         });
       } else {
         try {
-          const { bodyPreview, bodyTruncated } = await readBoundedPreview(res);
+          const { bodyPreview, bodyTruncated } = await readBoundedPreview(res, 3000);
           entry.bodyPreview = bodyPreview;
           entry.bodyTruncated = bodyTruncated;
         } catch (bodyErr) {
@@ -258,9 +281,25 @@
     const realSend = xhr.send.bind(xhr);
     xhr.send = function (...args) {
       startedAt = new Date().toISOString();
-      xhr.addEventListener('loadend', () => {
-        const entry = { via: 'xhr', method, url, status: xhr.status, startedAt, endedAt: new Date().toISOString() };
-        if (urlMatchesCaptureFilter(url)) {
+      let xhrFailKind = null;
+      const onErr = () => { xhrFailKind = 'network error'; };
+      const onAbort = () => { xhrFailKind = 'aborted'; };
+      const onTimeout = () => { xhrFailKind = 'timeout'; };
+      const cleanupXhr = () => {
+        xhr.removeEventListener('error', onErr);
+        xhr.removeEventListener('abort', onAbort);
+        xhr.removeEventListener('timeout', onTimeout);
+        xhr.removeEventListener('loadend', onLoadEnd);
+      };
+      const onLoadEnd = () => {
+        cleanupXhr();
+        const entry = {
+          via: 'xhr', method, url, status: xhr.status,
+          ...(xhrFailKind ? { error: `XHR ${xhrFailKind}` } : {}),
+          startedAt, endedAt: new Date().toISOString(),
+        };
+        const shouldCapture = urlMatchesCaptureFilter(url) || xhr.status >= 400;
+        if (shouldCapture) {
           try {
             if (!xhr.responseType || xhr.responseType === 'text') {
               const text = xhr.responseText;
@@ -278,8 +317,18 @@
           }
         }
         safeRecordNet(entry);
-      }, { once: true });
-      return realSend(...args);
+      };
+      xhr.addEventListener('error', onErr, { once: true });
+      xhr.addEventListener('abort', onAbort, { once: true });
+      xhr.addEventListener('timeout', onTimeout, { once: true });
+      xhr.addEventListener('loadend', onLoadEnd, { once: true });
+      try {
+        return realSend(...args);
+      } catch (err) {
+        cleanupXhr();
+        safeRecordNet({ via: 'xhr', method, url, status: 0, error: String(err), startedAt, endedAt: new Date().toISOString() });
+        throw err;
+      }
     };
     return xhr;
   }
@@ -301,26 +350,33 @@
   function stringifyArg(a) {
     let s;
     if (typeof a === 'string') s = a;
-    else { try { s = JSON.stringify(a); } catch { s = String(a); } }
+    else if (a instanceof Error) s = a.stack || `${a.name}: ${a.message}`;
+    else {
+      try { s = JSON.stringify(a); } catch {
+        try { s = String(a); } catch { s = '[unserializable]'; }
+      }
+    }
     if (s === undefined) return 'undefined';
     return s.length > MAX_CONSOLE_ARG_CHARS ? `${s.slice(0, MAX_CONSOLE_ARG_CHARS)}...(+${s.length - MAX_CONSOLE_ARG_CHARS} chars)` : s;
   }
   function recordConsole(entry) {
-    pageEpoch += 1;
-    consoleLog.push(entry);
-    if (consoleLog.length > MAX_CONSOLE_LOG) consoleLog.shift();
-    queueEvent(pendingConsole, entry);
-    if (pendingConsole.length >= EVENT_BATCH_CAP) flushQueue('console', pendingConsole);
+    try {
+      pageEpoch += 1;
+      consoleLog.push(entry);
+      if (consoleLog.length > MAX_CONSOLE_LOG) consoleLog.shift();
+      queueEvent(pendingConsole, entry);
+      if (pendingConsole.length >= EVENT_BATCH_CAP) flushQueue('console', pendingConsole);
+    } catch { /* never break host console logging */ }
   }
 
   const realConsoleError = console.error.bind(console);
   console.error = function webScoutConsoleError(...args) {
-    recordConsole({ level: 'error', message: args.map(stringifyArg).join(' '), stack: null, at: new Date().toISOString() });
+    try { recordConsole({ level: 'error', message: args.map(stringifyArg).join(' '), stack: null, at: new Date().toISOString() }); } catch { /* ignore */ }
     return realConsoleError(...args);
   };
   const realConsoleWarn = console.warn.bind(console);
   console.warn = function webScoutConsoleWarn(...args) {
-    recordConsole({ level: 'warn', message: args.map(stringifyArg).join(' '), stack: null, at: new Date().toISOString() });
+    try { recordConsole({ level: 'warn', message: args.map(stringifyArg).join(' '), stack: null, at: new Date().toISOString() }); } catch { /* ignore */ }
     return realConsoleWarn(...args);
   };
   window.addEventListener('error', (event) => {
@@ -347,16 +403,19 @@
         try { req.transaction.abort(); } catch { /* already aborting */ }
       };
       req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(wouldCreate ? new Error(`IndexedDB '${DB_NAME}' does not exist yet - the app has not created it (nothing was created)`) : req.error);
+      req.onerror = () => {
+        if (!wouldCreate) { reject(req.error); return; }
+        const hint = typeof indexedDB.databases === 'function'
+          ? indexedDB.databases().then((dbs) => {
+            const names = dbs.map((d) => d.name).filter(Boolean);
+            return names.length ? ` (available DBs: ${names.join(', ')} - pass ?webscout_db=<name>)` : '';
+          }).catch(() => '')
+          : Promise.resolve('');
+        hint.then((extra) => reject(new Error(`IndexedDB '${DB_NAME}' does not exist yet - the app has not created it (nothing was created)${extra}`)));
+      };
     });
   }
 
-  // Reads every row AND the store's real keyPath (not every store in this
-  // app uses keyPath: 'id' - js/db.js has real exceptions like
-  // capital_entries: 'date', settings: 'key', research_attachment_blobs:
-  // 'sha256', network_health_snapshots: compound ['contact_id','date'] - a
-  // diff engine that assumed 'id' would silently produce wrong/empty diffs
-  // on those stores, so the real keyPath travels with the dump).
   function readStore(db, storeName, where) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readonly');
@@ -365,11 +424,6 @@
       const req = store.getAll();
       req.onsuccess = () => {
         let rows = req.result;
-        // Same exact-equality `where` semantics as idb.dump - filtered
-        // IN-PAGE, before the rows ever reach the WebSocket. Used by
-        // idb.snapshot below to take a scoped-by-content (not just
-        // scoped-by-store) capture, for a store where only a known subset
-        // is actually relevant to a CRV pass.
         if (where && typeof where === 'object') {
           const entries = Object.entries(where);
           rows = rows.filter((r) => entries.every(([k, v]) => JSON.stringify(r?.[k]) === JSON.stringify(v)));
@@ -377,6 +431,7 @@
         resolve({ keyPath, rows });
       };
       req.onerror = () => reject(req.error);
+      tx.onabort = () => reject(tx.error || new Error(`readStore(${storeName}) transaction aborted`));
     });
   }
 
@@ -430,7 +485,8 @@
   // ambiguity case this file already guards. document.body itself has no
   // offsetParent and must never be filtered out by this check.
   function isRendered(el) {
-    return el === document.body || el.offsetParent !== null || el.getClientRects().length > 0;
+    // Use != null (not !== null) so SVGElements (whose offsetParent is undefined) do not bypass visibility filtering.
+    return el === document.body || el.offsetParent != null || el.getClientRects().length > 0;
   }
 
   const BROAD_QUERY_SELECTORS = new Set(['body', 'html', '#app', '#root', 'main', '#main', '*']);
@@ -485,8 +541,16 @@
     return typeof value;
   }
 
+  function classNameOf(el) {
+    if (!el) return '';
+    if (typeof el.className === 'string') return el.className;
+    if (el.className && typeof el.className.baseVal === 'string') return el.className.baseVal;
+    return '';
+  }
+
   function previewOf(el, i) {
-    const cls = el.className ? `.${String(el.className).trim().split(/\s+/).join('.')}` : '';
+    const rawCls = classNameOf(el).trim();
+    const cls = rawCls ? `.${rawCls.split(/\s+/).join('.')}` : '';
     return `[${i}] <${el.tagName.toLowerCase()}${el.id ? `#${el.id}` : ''}${cls}> ${(el.textContent ?? '').trim().slice(0, 60)}`;
   }
 
@@ -512,6 +576,28 @@
       throw new Error(`selector matched ${all.length} element(s) (${visible.length} visible), ambiguous: ${JSON.stringify(preview)} - pass nth to pick one`);
     }
     return { el: all[0], autoPickedFromAmbiguous: false };
+  }
+
+  // Selector stability hint: only computed when the caller used a brittle selector
+  // (nth-child/nth-of-type, deep > chain, or --nth > 0) and the element has a stable hook.
+  function suggestAltSelector(el, selector, nth) {
+    try {
+      const isBrittle = (nth !== undefined && Number(nth) > 0) || /:nth-(child|of-type)\b/i.test(selector) || (String(selector || '').match(/>/g)?.length ?? 0) >= 3;
+      if (!isBrittle || !el || typeof el.getAttribute !== 'function') return undefined;
+      const id = el.getAttribute('id');
+      const dataTestId = el.getAttribute('data-testid');
+      const dataTest = el.getAttribute('data-test');
+      const aria = el.getAttribute('aria-label');
+      const name = el.getAttribute('name');
+      const escAttr = (v) => String(v).replace(/["\\]/g, '\\$&');
+      const candidate = (id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) && document.querySelectorAll(`#${id}`).length === 1) ? `#${id}`
+        : (dataTestId && document.querySelectorAll(`[data-testid="${escAttr(dataTestId)}"]`).length === 1) ? `[data-testid="${escAttr(dataTestId)}"]`
+        : (dataTest && document.querySelectorAll(`[data-test="${escAttr(dataTest)}"]`).length === 1) ? `[data-test="${escAttr(dataTest)}"]`
+        : (aria && document.querySelectorAll(`[aria-label="${escAttr(aria)}"]`).length === 1) ? `[aria-label="${escAttr(aria)}"]`
+        : (name && document.querySelectorAll(`[name="${escAttr(name)}"]`).length === 1) ? `[name="${escAttr(name)}"]`
+        : null;
+      return candidate && candidate !== selector ? candidate : undefined;
+    } catch { return undefined; }
   }
 
   // ---------- React fiber inspection (dom-tree walk for props/state/hooks;
@@ -962,6 +1048,8 @@
     // Short (200ms) grace window, not a full dom.settle wait - this is a
     // cheap same-tick-ish signal, not a "wait until done" primitive; use
     // dom.wait/dom.settle after this for anything that renders async.
+    // Selector stability hint: only computed when the caller used a brittle selector
+    // (nth-child/nth-of-type, deep > chain, or --nth > 0) and the element has a stable hook.
     'dom.click': ({ selector, nth }) => new Promise((resolve, reject) => {
       let target;
       try {
@@ -971,28 +1059,10 @@
         return;
       }
       const { el, autoPickedFromAmbiguous, filteredHiddenCount } = target;
-      // Selector stability hint: only computed when the caller used a brittle selector
-      // (nth-child/nth-of-type, deep > chain, or --nth > 0) and the element has a stable hook.
-      let altSelector;
-      try {
-        const isBrittle = (nth !== undefined && Number(nth) > 0) || /:nth-(child|of-type)\b/i.test(selector) || (selector.match(/>/g)?.length ?? 0) >= 3;
-        if (isBrittle && el && typeof el.getAttribute === 'function') {
-          const id = el.getAttribute('id');
-          const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
-          const aria = el.getAttribute('aria-label');
-          const name = el.getAttribute('name');
-          const escAttr = (v) => String(v).replace(/["\\]/g, '\\$&');
-          const candidate = (id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) && document.querySelectorAll(`#${id}`).length === 1) ? `#${id}`
-            : (testId && document.querySelectorAll(`[data-testid="${escAttr(testId)}"]`).length === 1) ? `[data-testid="${escAttr(testId)}"]`
-            : (aria && document.querySelectorAll(`[aria-label="${escAttr(aria)}"]`).length === 1) ? `[aria-label="${escAttr(aria)}"]`
-            : (name && document.querySelectorAll(`[name="${escAttr(name)}"]`).length === 1) ? `[name="${escAttr(name)}"]`
-            : null;
-          if (candidate && candidate !== selector) altSelector = candidate;
-        }
-      } catch { /* advisory only */ }
+      const altSelector = suggestAltSelector(el, selector, nth);
       const hrefBefore = location.href;
       let mutated = false;
-      const observer = new MutationObserver(() => { mutated = true; });
+      const observer = new MutationObserver(() => { mutated = true; observer.disconnect(); });
       observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
       try {
         if (typeof el.click === 'function') {
@@ -1042,7 +1112,7 @@
       };
       const hrefBefore = location.href;
       let mutated = false;
-      const observer = new MutationObserver(() => { mutated = true; });
+      const observer = new MutationObserver(() => { mutated = true; observer.disconnect(); });
       observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
       let dropAccepted = false;
       try {
@@ -1073,8 +1143,11 @@
     // selector itself; `changed`/`text`/`stable`/`stableCount` are the same
     // options dom.wait already takes, applied to the wait phase only.
     'dom.clickWait': async ({ selector, nth, waitSelector, text, timeoutMs, changed, stable, stableCount }) => {
+      const targetWaitSelector = waitSelector || selector;
+      // Capture baseline BEFORE clicking so synchronous or <200ms DOM updates are not missed by --changed.
+      const preBaseline = changed ? (document.querySelector(targetWaitSelector)?.textContent ?? null) : undefined;
       const clickResult = await handlers['dom.click']({ selector, nth });
-      const waitResult = await handlers['dom.wait']({ selector: waitSelector || selector, text, timeoutMs, changed, stable, stableCount });
+      const waitResult = await handlers['dom.wait']({ selector: targetWaitSelector, text, timeoutMs, changed, stable, stableCount, _baseline: preBaseline });
       return { click: clickResult, wait: waitResult };
     },
     // Waits until the DOM has been quiet (no mutations observed) for
@@ -1126,12 +1199,14 @@
     }),
     'dom.fill': ({ selector, value, nth }) => {
       const { el, autoPickedFromAmbiguous, filteredHiddenCount } = resolveTarget(selector, nth);
+      const altSelector = suggestAltSelector(el, selector, nth);
       const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
       if (setter) setter.call(el, value); else el.value = value;
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
       return {
         filled: true,
+        ...(altSelector ? { altSelector } : {}),
         ...(autoPickedFromAmbiguous ? { autoPickedFromAmbiguous, filteredHiddenCount, note: `selector was ambiguous but exactly one match was visible - auto-picked it, ${filteredHiddenCount} hidden match(es) skipped. Pass --nth explicitly if this wasn't the intended element.` } : {}),
       };
     },
@@ -1162,10 +1237,10 @@
     // waits for a MutationObserver quiet PERIOD across a whole subtree,
     // generic completion signal) - this only cares about one selector's own
     // text content reading the same value repeatedly.
-    'dom.wait': ({ selector, text, timeoutMs, changed, stable, stableCount }) => new Promise((resolve, reject) => {
+    'dom.wait': ({ selector, text, timeoutMs, changed, stable, stableCount, _baseline }) => new Promise((resolve, reject) => {
       const limit = Number(timeoutMs) || 10000;
       const start = Date.now();
-      const baseline = changed ? (document.querySelector(selector)?.textContent ?? null) : null;
+      const baseline = changed ? (_baseline !== undefined ? _baseline : (document.querySelector(selector)?.textContent ?? null)) : null;
       const neededStableReads = Math.max(2, Number(stableCount) || 3);
       let lastStableText;
       let stableReads = 0;
@@ -1176,28 +1251,36 @@
       const check = () => {
         const el = document.querySelector(selector);
         if (stable) {
-          const current = el ? (el.textContent ?? '') : null;
-          if (current === lastStableText) {
-            stableReads += 1;
+          if (el) {
+            const current = el.textContent ?? '';
+            if (current === lastStableText) {
+              stableReads += 1;
+            } else {
+              lastStableText = current;
+              stableReads = 1;
+            }
+            if (stableReads >= neededStableReads) {
+              cleanup();
+              const altSelector = suggestAltSelector(el, selector);
+              resolve({ found: true, stable: true, stableReads, waitedMs: Date.now() - start, outerHTML: el.outerHTML.slice(0, 2000), ...(altSelector ? { altSelector } : {}) });
+              return;
+            }
           } else {
-            lastStableText = current;
-            stableReads = 1;
-          }
-          if (stableReads >= neededStableReads) {
-            cleanup();
-            resolve({ found: !!el, stable: true, stableReads, waitedMs: Date.now() - start, outerHTML: el ? el.outerHTML.slice(0, 2000) : null });
-            return;
+            lastStableText = undefined;
+            stableReads = 0;
           }
         } else if (changed) {
           const current = el ? (el.textContent ?? '') : null;
           if (current !== baseline) {
             cleanup();
-            resolve({ found: true, changed: true, waitedMs: Date.now() - start, outerHTML: el ? el.outerHTML.slice(0, 2000) : null });
+            const altSelector = el ? suggestAltSelector(el, selector) : undefined;
+            resolve({ found: true, changed: true, waitedMs: Date.now() - start, outerHTML: el ? el.outerHTML.slice(0, 2000) : null, ...(altSelector ? { altSelector } : {}) });
             return;
           }
         } else if (el && (text === undefined || text === null || (el.textContent ?? '').includes(text))) {
           cleanup();
-          resolve({ found: true, waitedMs: Date.now() - start, outerHTML: el.outerHTML.slice(0, 2000) });
+          const altSelector = suggestAltSelector(el, selector);
+          resolve({ found: true, waitedMs: Date.now() - start, outerHTML: el.outerHTML.slice(0, 2000), ...(altSelector ? { altSelector } : {}) });
           return;
         }
         if (Date.now() - start >= limit) {
@@ -1321,6 +1404,44 @@
           rows = full.rows;
           totalCount = rows.length;
           matchedCount = rows.length;
+        } else if (!hasWhere) {
+          // Fast path: without a `where` filter, os.count() + os.getAll(null, lim) avoids scanning every row.
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(store, 'readonly');
+            const os = tx.objectStore(store);
+            keyPath = os.keyPath;
+            const cReq = os.count();
+            cReq.onsuccess = () => {
+              totalCount = cReq.result;
+              matchedCount = totalCount;
+              if (countOnly) {
+                const sReq = os.getAll(null, 25);
+                sReq.onsuccess = () => {
+                  for (const r of sReq.result) {
+                    try { sampleBytes += JSON.stringify(r).length + 1; sampleRows += 1; } catch { /* ignore */ }
+                  }
+                  resolve();
+                };
+                sReq.onerror = () => reject(sReq.error);
+                return;
+              }
+              const gReq = lim !== undefined ? os.getAll(null, lim) : os.getAll();
+              gReq.onsuccess = () => {
+                for (const r of gReq.result) {
+                  if (sampleRows < 25) {
+                    try { sampleBytes += JSON.stringify(r).length + 1; sampleRows += 1; } catch { /* ignore */ }
+                  }
+                  rows.push(hasFields
+                    ? Object.fromEntries(fields.filter((f) => r && Object.prototype.hasOwnProperty.call(r, f)).map((f) => [f, r[f]]))
+                    : r);
+                }
+                resolve();
+              };
+              gReq.onerror = () => reject(gReq.error);
+            };
+            cReq.onerror = () => reject(cReq.error);
+            tx.onabort = () => reject(tx.error || new Error('idb.dump transaction aborted'));
+          });
         } else {
           await new Promise((resolve, reject) => {
             const tx = db.transaction(store, 'readonly');
@@ -1375,20 +1496,26 @@
     'idb.get': ({ store, key, fields }, ctx) => new Promise((resolve, reject) => {
       openDb().then((db) => {
         if (!db.objectStoreNames.contains(store)) { db.close(); reject(new Error(`no such store: ${store}`)); return; }
-        const tx = db.transaction(store, 'readonly');
-        const req = tx.objectStore(store).get(key);
-        req.onsuccess = () => {
-          db.close();
-          const row = req.result ?? null;
-          if (row && isFieldList(fields) && typeof row === 'object') {
-            const projected = projectKeys(row, fields.map(String));
-            noteAvoided(ctx, JSON.stringify(row).length, JSON.stringify(projected).length);
-            resolve({ store, key, found: true, row: projected, fields });
-            return;
-          }
-          resolve({ store, key, found: req.result !== undefined, row });
-        };
-        req.onerror = () => { db.close(); reject(req.error); };
+        let settled = false;
+        const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
+        try {
+          const tx = db.transaction(store, 'readonly');
+          const req = tx.objectStore(store).get(key);
+          req.onsuccess = () => {
+            const row = req.result ?? null;
+            if (row && isFieldList(fields) && typeof row === 'object') {
+              const projected = projectKeys(row, fields.map(String));
+              noteAvoided(ctx, JSON.stringify(row).length, JSON.stringify(projected).length);
+              done(resolve, { store, key, found: true, row: projected, fields });
+              return;
+            }
+            done(resolve, { store, key, found: req.result !== undefined, row });
+          };
+          req.onerror = () => done(reject, req.error);
+          tx.onabort = () => done(reject, tx.error || new Error('idb.get transaction aborted'));
+        } catch (err) {
+          done(reject, err);
+        }
       }, reject);
     }),
     // Full per-store dump (each with its real keyPath), no local id/Map
@@ -1429,11 +1556,14 @@
             const autoIncrement = os.autoIncrement;
             const problems = [];
             if (!row || typeof row !== 'object' || Array.isArray(row)) problems.push('row must be a plain JSON object');
-            if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row) && !autoIncrement) {
+            if (keyPath === null && !autoIncrement) {
+              problems.push('store uses out-of-line keys (keyPath: null) and is not autoIncrement - cannot put without an explicit out-of-line key');
+            }
+            if (typeof keyPath === 'string' && row && typeof row === 'object' && valueAtPath(row, keyPath) === undefined && !autoIncrement) {
               problems.push(`row is missing required keyPath field "${keyPath}" and the store is not autoIncrement`);
             }
             if (Array.isArray(keyPath)) {
-              const missing = keyPath.filter((k) => !row || !(k in row));
+              const missing = keyPath.filter((k) => !row || valueAtPath(row, k) === undefined);
               if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
             }
             done(resolve, { dryRun: true, store, keyPath, autoIncrement, valid: problems.length === 0, problems });
@@ -1472,11 +1602,14 @@
             const results = rows.map((row, index) => {
               const problems = [];
               if (!row || typeof row !== 'object' || Array.isArray(row)) problems.push('row must be a plain JSON object');
-              if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row) && !autoIncrement) {
+              if (keyPath === null && !autoIncrement) {
+                problems.push('store uses out-of-line keys (keyPath: null) and is not autoIncrement');
+              }
+              if (typeof keyPath === 'string' && row && typeof row === 'object' && valueAtPath(row, keyPath) === undefined && !autoIncrement) {
                 problems.push(`row is missing required keyPath field "${keyPath}" and the store is not autoIncrement`);
               }
               if (Array.isArray(keyPath)) {
-                const missing = keyPath.filter((k) => !row || !(k in row));
+                const missing = keyPath.filter((k) => !row || valueAtPath(row, k) === undefined);
                 if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
               }
               return { index, valid: problems.length === 0, problems };
@@ -1533,7 +1666,7 @@
             if (existing === undefined) { done(reject, new Error(`idb.patch found no existing row in '${store}' for key ${JSON.stringify(key)} - use "idb put" to insert a new row instead`)); return; }
             merged = { ...existing, ...patch };
             try {
-              const putReq = os.put(merged);
+              const putReq = os.keyPath === null ? os.put(merged, key) : os.put(merged);
               putReq.onerror = () => done(reject, putReq.error);
             } catch (err) {
               done(reject, err);
@@ -1611,7 +1744,8 @@
     }),
     'idb.wait': ({ store, countGte, timeoutMs }) => new Promise((resolve, reject) => {
       const limit = Number(timeoutMs) || 10000;
-      const threshold = Number(countGte);
+      const parsedThreshold = Number(countGte);
+      const threshold = Number.isFinite(parsedThreshold) ? parsedThreshold : 1;
       const start = Date.now();
       let timer = null;
       let stopped = false;
@@ -2202,7 +2336,16 @@
 
   function safeSend(socket, obj) {
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
-    try { socket.send(JSON.stringify(obj)); } catch { /* socket closed mid-command */ }
+    let encoded;
+    try {
+      encoded = JSON.stringify(obj, (_k, v) => (typeof v === 'bigint' ? `${v}n` : v));
+    } catch (serErr) {
+      if (obj && obj.kind === 'response' && obj.id !== undefined) {
+        try { socket.send(JSON.stringify({ kind: 'response', id: obj.id, ok: false, error: `result serialization failed: ${serErr?.message || String(serErr)}` })); } catch { /* socket closed */ }
+      }
+      return;
+    }
+    try { socket.send(encoded); } catch { /* socket closed mid-command */ }
   }
 
   function connect() {

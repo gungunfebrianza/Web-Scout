@@ -9,6 +9,7 @@ export async function startMapServer({ config, target = null, port = 4310, host 
   if (target && !/^https?:\/\//i.test(target)) throw new Error(`live target must start with http:// or https:// (got "${target}")`);
   const live = target ? { ...config.live, target } : null;
   let graph = await buildGraph(config, { root: config.root });
+  let liveInFlight = null;
 
   const server = http.createServer(async (req, res) => {
     const send = (code, type, body) => { res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
@@ -22,7 +23,8 @@ export async function startMapServer({ config, target = null, port = 4310, host 
       if (url.pathname === '/graph.json') return send(200, 'application/json', JSON.stringify(graph));
       if (url.pathname === '/__live') {
         if (!live) return send(404, 'text/plain', 'no live target configured');
-        return send(200, 'application/json', JSON.stringify(await runProbes(graph, live)));
+        if (!liveInFlight) liveInFlight = runProbes(graph, live).finally(() => { liveInFlight = null; });
+        return send(200, 'application/json', JSON.stringify(await liveInFlight));
       }
       return send(404, 'text/plain', 'not found');
     } catch (err) {

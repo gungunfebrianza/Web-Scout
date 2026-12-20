@@ -29,38 +29,64 @@ export const DEFAULT_KINDS = {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const CALIBRATION_PATH = process.env.WEBSCOUT_TOKEN_CALIBRATION || path.join(__dirname, 'token-calibration.json');
+const calibrationFilePath = () => process.env.WEBSCOUT_TOKEN_CALIBRATION || CALIBRATION_PATH;
 
 let loaded;
+let loadedSig = null;
+
+function calibrationFileSig() {
+  const p = calibrationFilePath();
+  try {
+    const st = fs.statSync(p);
+    return `${p}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return `${p}:missing`;
+  }
+}
 
 function loadCalibration() {
+  const p = calibrationFilePath();
   try {
-    const parsed = JSON.parse(fs.readFileSync(CALIBRATION_PATH, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
     const kinds = {};
     for (const k of Object.keys(DEFAULT_KINDS)) {
       const m = parsed.kinds?.[k];
       if (m && [m.ratio, m.low, m.high].every((n) => Number.isFinite(n) && n > 0) && m.low <= m.ratio && m.ratio <= m.high) kinds[k] = { ratio: m.ratio, low: m.low, high: m.high };
     }
-    return { kinds, meta: { model: parsed.model ?? null, sampledAt: parsed.sampledAt ?? null, method: parsed.method ?? 'count_tokens', path: CALIBRATION_PATH } };
+    const perReplyConstantTokens = Number.isFinite(Number(parsed.perReplyConstantTokens)) && Number(parsed.perReplyConstantTokens) >= 0
+      ? Number(parsed.perReplyConstantTokens) : null;
+    return { kinds, meta: { model: parsed.model ?? null, sampledAt: parsed.sampledAt ?? null, method: parsed.method ?? 'count_tokens', path: p, perReplyConstantTokens } };
   } catch {
     return { kinds: {}, meta: null };
   }
 }
 
 function state() {
-  if (!loaded) loaded = loadCalibration();
+  const sig = calibrationFileSig();
+  if (!loaded || loadedSig !== sig) {
+    loaded = loadCalibration();
+    loadedSig = sig;
+  }
   return loaded;
 }
 
-export function resetCalibrationCache() { loaded = undefined; }
+export function resetCalibrationCache() { loaded = undefined; loadedSig = null; }
 
 export function kindsInUse() {
   const { kinds } = state();
   return Object.fromEntries(Object.entries(DEFAULT_KINDS).map(([k, d]) => [k, kinds[k] ?? d]));
 }
 
-// Which kind of text a command's result mostly is.
+// Which kind of text a command's result mostly is. Non-markup DOM interactions return small JSON objects;
+// dom.query (outerHTML) and generic dom.*/react.* probes stay classified as 'html'.
+const JSON_DOM_TYPES = new Set([
+  'dom.click', 'dom.clickWait', 'dom.fill', 'dom.drag', 'dom.rect', 'dom.computedStyle',
+  'dom.wait', 'dom.settle', 'dom.pick', 'dom.screenshot', 'dom.extractAll',
+]);
 export function kindForType(type) {
-  return /^(dom\.|react\.)/.test(String(type)) ? 'html' : 'json';
+  const t = String(type);
+  if (JSON_DOM_TYPES.has(t)) return 'json';
+  return /^(dom\.|react\.)/.test(t) ? 'html' : 'json';
 }
 
 // { est, low, high } tokens for `chars` characters of `kind`. `est` follows the
@@ -125,6 +151,7 @@ export function estimatorInfo({ now = Date.now(), autoCalibrate } = {}) {
     staleAfterDays: STALE_AFTER_DAYS,
     calibratedKinds: calibrated,
     method: meta?.method ?? null,
+    ...(meta?.perReplyConstantTokens != null ? { perReplyConstantTokens: meta.perReplyConstantTokens } : {}),
     kinds: kindsInUse(),
     source: meta && calibrated.length ? `measured (${meta.method === 'transcripts' ? 'from session transcripts, an estimate' : (meta.model ?? 'unknown model')}, ${meta.sampledAt ?? 'unknown date'})` : 'uncalibrated rule-of-thumb defaults',
     note: notes[status],

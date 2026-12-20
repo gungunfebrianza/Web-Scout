@@ -88,6 +88,20 @@ function requireField(params, name) {
   return v;
 }
 
+function requireIntId(params, name) {
+  const raw = requireField(params, name);
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`params.${name} must be a positive integer`);
+  return n;
+}
+
+function optIntId(v, name) {
+  if (v === undefined || v === null || v === '') return undefined;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n <= 0) throw new Error(`params.${name} must be a positive integer`);
+  return n;
+}
+
 const TOOLS = [
   {
     name: 'webscout_meta',
@@ -107,7 +121,10 @@ const TOOLS = [
     actions: {
       status: () => request('GET', '/health', undefined, { autostart: false }),
       ping: (p) => request('POST', '/ping', { agent: p?.agent }),
-      token_report: (p) => request('GET', p?.sessionId ? `/sessions/${p.sessionId}/token-report` : '/token-report'),
+      token_report: (p) => {
+        const sid = optIntId(p?.sessionId, 'sessionId');
+        return request('GET', sid ? `/sessions/${sid}/token-report` : '/token-report');
+      },
       debug_state: (p) => sendCmd('debug.state', {}, p),
       describe: (p) => describeAction(p),
       agents: () => request('GET', '/agents'),
@@ -194,15 +211,15 @@ const TOOLS = [
           autoRecover: p.autoRecover || undefined,
           ifStaleMin: p.ifStaleMin !== undefined && p.ifStaleMin !== null ? Number(p.ifStaleMin) : undefined,
         });
-        // Folds the CLI's separate stderr-only warnOnDbVersionDrift() into
-        // the returned result instead - an MCP client has no equivalent of
-        // a terminal's visible stderr line by default.
-        let dbVersionDrift;
-        try { dbVersionDrift = (await request('GET', '/health')).db_version_drift; } catch { /* best-effort */ }
+        // Reuse dbVersionDrift folded into session start briefing (0 extra round trips when present).
+        let dbVersionDrift = session.dbVersionDrift;
+        if (dbVersionDrift === undefined) {
+          try { dbVersionDrift = (await request('GET', '/health')).db_version_drift; } catch { /* best-effort */ }
+        }
         return { ...session, dbVersionDrift };
       },
       end: async (p) => {
-        let id = p?.id;
+        let id = optIntId(p?.id, 'id');
         if (!id) {
           const health = await request('GET', '/health');
           if (!health.active_session) throw new Error('no active session to end - pass params.id');
@@ -219,9 +236,9 @@ const TOOLS = [
       },
       current: async () => (await request('GET', '/health')).active_session ?? { active: false },
       list: () => request('GET', '/sessions'),
-      replay: (p) => request('POST', `/sessions/${requireField(p, 'id')}/replay`, { all: p.all === true, confirm: p.confirm === true, agent: p.agent }),
+      replay: (p) => request('POST', `/sessions/${requireIntId(p, 'id')}/replay`, { all: p.all === true, confirm: p.confirm === true, agent: p.agent }),
       show: async (p) => {
-        const id = requireField(p, 'id');
+        const id = requireIntId(p, 'id');
         const [session, actions, snapshots, diffs, qa, consoleEntries, net] = await Promise.all([
           request('GET', `/sessions/${id}`),
           request('GET', `/sessions/${id}/actions?full=1`),
@@ -234,33 +251,33 @@ const TOOLS = [
         return { session, actions, snapshots, diffs, qa, console: consoleEntries, net };
       },
       report: async (p) => {
-        const id = requireField(p, 'id');
+        const id = requireIntId(p, 'id');
         if (p.verityPath) {
           const result = JSON.parse(fs.readFileSync(p.verityPath, 'utf8'));
-          await request('POST', '/verity/import', { sessionId: Number(id), label: p.verityPath, result });
+          await request('POST', '/verity/import', { sessionId: id, label: p.verityPath, result });
         }
         const { content } = await request('GET', `/sessions/${id}/report?format=${p.format === 'json' ? 'json' : 'md'}`);
         if (p.out) { fs.writeFileSync(p.out, content, 'utf8'); return { wrote: p.out }; }
         return { content };
       },
-      cleanup: (p) => request('POST', `/sessions/${requireField(p, 'id')}/cleanup`, {
-        confirm: !!p.confirm, sinceSnapshotId: p.sinceSnapshotId !== undefined ? Number(p.sinceSnapshotId) : undefined, summary: !!p.summary, agent: p.agent,
+      cleanup: (p) => request('POST', `/sessions/${requireIntId(p, 'id')}/cleanup`, {
+        confirm: !!p.confirm, sinceSnapshotId: optIntId(p.sinceSnapshotId, 'sinceSnapshotId'), summary: !!p.summary, agent: p.agent,
       }),
       assert: (p) => {
-        const id = requireField(p, 'id');
+        const id = requireIntId(p, 'id');
         let checks = requireField(p, 'checks');
         if (!Array.isArray(checks)) checks = [checks];
         return request('POST', `/sessions/${id}/assert`, { checks, agent: p.agent });
       },
-      ask: (p) => request('POST', '/ask', { sessionId: p?.sessionId, question: requireField(p, 'question') }),
+      ask: (p) => request('POST', '/ask', { sessionId: optIntId(p?.sessionId, 'sessionId'), question: requireField(p, 'question'), focusActionId: optIntId(p?.focusActionId, 'focusActionId') }),
       verity_import: (p) => {
-        const sessionId = requireField(p, 'sessionId');
+        const sessionId = requireIntId(p, 'sessionId');
         const result = p.result ?? (p.path ? JSON.parse(fs.readFileSync(p.path, 'utf8')) : undefined);
         if (!result) throw new Error('params.result (inline JSON) or params.path (local file) is required');
-        return request('POST', '/verity/import', { sessionId: Number(sessionId), label: p.label ?? p.path, result });
+        return request('POST', '/verity/import', { sessionId, label: p.label ?? p.path, result });
       },
-      verity_history: (p) => verityHistory({ sessionId: p?.sessionId, label: p?.label, limit: p?.limit }),
-      verity_show: (p) => request('GET', `/verity-runs/${requireField(p, 'id')}`),
+      verity_history: (p) => verityHistory({ sessionId: optIntId(p?.sessionId, 'sessionId'), label: p?.label, limit: p?.limit }),
+      verity_show: (p) => request('GET', `/verity-runs/${requireIntId(p, 'id')}`),
     },
   },
   {
@@ -383,7 +400,15 @@ const TOOLS = [
         const result = await sendCmd('idb.putMany', { store, rows: requireField(p, 'rows') }, p);
         const file = manifestPath(p?.manifest);
         const manifest = readManifest(file);
-        const ids = (result.rows || []).map((row) => (Array.isArray(result.keyPath) ? result.keyPath.map((k) => row?.[k]) : row?.[result.keyPath]));
+        const pathVal = (obj, kp) => {
+          if (!obj || typeof obj !== 'object' || typeof kp !== 'string') return undefined;
+          if (kp in obj) return obj[kp];
+          if (!kp.includes('.')) return undefined;
+          let cur = obj;
+          for (const seg of kp.split('.')) { if (cur == null || typeof cur !== 'object') return undefined; cur = cur[seg]; }
+          return cur;
+        };
+        const ids = (result.rows || []).map((row) => (Array.isArray(result.keyPath) ? result.keyPath.map((k) => pathVal(row, k)) : pathVal(row, result.keyPath)));
         let entry = manifest.entries.find((e) => e.store === store);
         if (!entry) { entry = { store, ids: [] }; manifest.entries.push(entry); }
         entry.ids.push(...ids);
@@ -395,16 +420,23 @@ const TOOLS = [
         const manifest = readManifest(file);
         if (!manifest.entries.length) return { cleaned: [], note: `no manifest entries at ${file} - nothing to clean up` };
         const cleaned = [];
+        const remaining = [];
         for (const entry of manifest.entries) {
           if (!entry.ids.length) continue;
           const result = await sendCmd('idb.deleteMany', { store: entry.store, keys: entry.ids }, p);
           cleaned.push({ store: entry.store, ...result });
+          const failedKeys = Array.isArray(result?.failedKeys) ? result.failedKeys : [];
+          if (failedKeys.length) remaining.push({ store: entry.store, ids: failedKeys });
+        }
+        if (remaining.length) {
+          writeManifest(file, { entries: remaining });
+          return { cleaned, remaining, manifest: file, warning: 'some manifest keys failed to delete and were kept in the manifest' };
         }
         try { fs.unlinkSync(file); } catch { /* already gone, or never written */ }
         return { cleaned, manifest: file };
       },
-      diff: (p) => request('POST', '/state/diff', { idA: Number(requireField(p, 'idA')), idB: Number(requireField(p, 'idB')), ...(p?.toExpect ? { toExpect: true } : {}) }),
-      diff_golden: (p) => request('POST', '/state/diff', { golden: requireField(p, 'name'), idB: Number(requireField(p, 'idB')), ...(p?.toExpect ? { toExpect: true } : {}) }),
+      diff: (p) => request('POST', '/state/diff', { idA: requireIntId(p, 'idA'), idB: requireIntId(p, 'idB'), ...(p?.toExpect ? { toExpect: true } : {}) }),
+      diff_golden: (p) => request('POST', '/state/diff', { golden: requireField(p, 'name'), idB: requireIntId(p, 'idB'), ...(p?.toExpect ? { toExpect: true } : {}) }),
       restore: (p) => request('POST', '/state/restore', { agent: p?.agent, snapshotId: p?.snapshotId !== undefined ? Number(p.snapshotId) : undefined, golden: p?.golden }),
       put: (p) => sendCmd('idb.put', { store: requireField(p, 'store'), row: requireField(p, 'row'), dryRun: !!p?.dryRun }, p),
       put_many: (p) => sendCmd('idb.putMany', { store: requireField(p, 'store'), rows: requireField(p, 'rows'), dryRun: !!p?.dryRun }, p),
@@ -493,14 +525,14 @@ const TOOLS = [
     actions: {
       record: (p) => request('POST', '/macros', { name: requireField(p, 'name'), sessionId: Number(requireField(p, 'sessionId')), all: !!p.all }),
       list: (p) => request('GET', `/macros${p?.risk || p?.health ? `?${[p?.risk ? 'risk=1' : '', p?.health ? 'health=1' : ''].filter(Boolean).join('&')}` : ''}`),
-      show: (p) => request('GET', `/macros/${requireField(p, 'id')}`),
-      run: (p) => request('POST', `/macros/${requireField(p, 'id')}/run`, {
+      show: (p) => request('GET', `/macros/${requireIntId(p, 'id')}`),
+      run: (p) => request('POST', `/macros/${requireIntId(p, 'id')}/run`, {
         agent: p?.agent, continueOnError: !!p.continueOnError, confirm: !!p.confirm, full: !!p.full, bisect: !!p.bisect || undefined, fromStep: p.fromStep !== undefined ? Number(p.fromStep) : undefined,
       }),
-      update: (p) => request('PUT', `/macros/${requireField(p, 'id')}/steps`, { steps: requireField(p, 'steps') }),
-      delete: (p) => request('DELETE', `/macros/${requireField(p, 'id')}`),
+      update: (p) => request('PUT', `/macros/${requireIntId(p, 'id')}/steps`, { steps: requireField(p, 'steps') }),
+      delete: (p) => request('DELETE', `/macros/${requireIntId(p, 'id')}`),
       export_verity: async (p) => {
-        const macro = await request('GET', `/macros/${requireField(p, 'id')}`);
+        const macro = await request('GET', `/macros/${requireIntId(p, 'id')}`);
         const { scenario, skipped } = buildVerityScenarioStub(macro);
         if (p.outPath) { fs.writeFileSync(p.outPath, JSON.stringify(scenario, null, 2), 'utf8'); return { wrote: p.outPath, stepCount: scenario.steps.length, skipped }; }
         return { scenario, skipped };
@@ -517,7 +549,7 @@ const TOOLS = [
       run: (p) => {
         const steps = p?.steps ?? (p?.path ? JSON.parse(fs.readFileSync(p.path, 'utf8')) : undefined);
         if (!steps) throw new Error('params.path or params.steps is required');
-        return runSuite(steps, { continueOnError: !!p?.continueOnError });
+        return runSuite(steps, { continueOnError: !!p?.continueOnError, agent: p?.agent });
       },
     },
   },
@@ -542,7 +574,7 @@ const TOOLS = [
       verify: (p) => request('POST', '/repair/verify', {
         agent: p?.agent, stores: requireField(p, 'stores'), type: requireField(p, 'type'), params: p?.params ?? {}, expect: p?.expect,
         patchActionId: p?.patchActionId, allowExtra: p?.allowExtra || undefined, verbose: p?.verbose || undefined, samples: numOrUndef(p?.samples),
-        ackRisk: p?.ackRisk === true || undefined, tryRecovery: p?.tryRecovery === true || undefined,
+        ackRisk: p?.ackRisk === true || undefined, tryRecovery: p?.tryRecovery === true || undefined, autoRemediate: p?.autoRemediate === true || undefined,
       }),
       causal_diff: (p) => request('GET', `/repair/causal-diff?a=${encodeURIComponent(requireField(p, 'sessionA'))}&b=${encodeURIComponent(requireField(p, 'sessionB'))}`),
     },
@@ -859,6 +891,16 @@ rl.on('line', (line) => {
     sendError(msg.id ?? null, -32603, `internal error: ${err.message}`);
   });
 });
+
+process.stdout.on('error', (err) => {
+  if (err?.code === 'EPIPE') {
+    shutdownSubscriptions();
+    process.exit(0);
+  }
+});
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => { shutdownSubscriptions(); process.exit(0); });
+}
 
 setNoteStyle('mcp'); // notices tell an MCP caller what to CALL, not what to type
 logErr(`${SERVER_NAME} MCP server ${SERVER_VERSION} ready (stdio) - relay expected at ${BASE}`);

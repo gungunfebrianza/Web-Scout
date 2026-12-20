@@ -125,6 +125,7 @@ export function normalizePageScope(value) {
 export function expandDragTargets(a) {
   const to = a?.params?.to;
   if (a?.type !== 'dom.drag' || typeof to !== 'string' || !to) return [a];
+  if (typeof a?.params?.selector === 'string' && normalizeSelector(to) === normalizeSelector(a.params.selector)) return [a];
   return [a, { ...a, params: { selector: to } }];
 }
 
@@ -289,7 +290,8 @@ export function buildSelectorFriction(actions, { matchKnownIssues = () => [], re
         if (!retried && nextTarget && targetKey(next.type, nextTarget) === key) {
           retried = true;
           entry.retries += 1;
-          entry.wastedTokens += actionTokens(next);
+          // Failed retries were already counted in the first pass over failed actions; only add succeeding retry tokens here.
+          if (next.ok) entry.wastedTokens += actionTokens(next);
         }
         if (recoveryFound || !next.ok) continue;
         const nextSel = nextTarget?.kind === 'selector' ? nextTarget.value : null;
@@ -398,8 +400,11 @@ export function buildRelapses(resolutions, actions, { verityRuns = [] } = {}) {
     }
   }
   for (const v of verityRuns ?? []) {
-    if (v?.passed || !v?.label) continue;
-    noteEvent(`verity::${v.label}`, v.imported_at ?? v.created_at, v.session_id, `verity run "${v.label}" failed (${v.fail_count ?? 1} step(s))`);
+    if (v?.passed !== 0 && v?.passed !== false) continue;
+    const label = String(v?.label ?? '').trim();
+    if (!label) continue;
+    const failCount = v.failed_count ?? v.fail_count ?? 1;
+    noteEvent(`verity::${label}`, v.imported_at ?? v.created_at, v.session_id, `verity run "${label}" failed (${failCount} step(s))`);
   }
   return [...since.entries()].map(([key, e]) => {
     const r = cutoffs.get(key);
@@ -435,7 +440,7 @@ export function buildReplayDiff(steps) {
     }
     if (o.result !== undefined && r.result !== undefined && stable(o.result) !== stable(r.result)) {
       const keys = new Set([...Object.keys(o.result ?? {}), ...Object.keys(r.result ?? {})]);
-      const changed = [...keys].filter((k) => !VOLATILE_KEYS.has(k) && JSON.stringify(o.result?.[k]) !== JSON.stringify(r.result?.[k])).slice(0, 5);
+      const changed = [...keys].filter((k) => !VOLATILE_KEYS.has(k) && stable(o.result?.[k]) !== stable(r.result?.[k])).slice(0, 5);
       return { ...base, kind: 'result-changed', changed };
     }
     const od = Number(o.durationMs) || 0;
@@ -603,8 +608,11 @@ export function createFrictionTracker({ persist = null } = {}) {
     // Called from the one place every action is logged. Returns the updated live entry when the
     // action carried a target (null otherwise) so callers can react to a failure immediately.
     note(sessionId, { type, params, origin, ok, error, durationMs, at }) {
-      // A drag also counts against its drop target (see expandDragTargets).
-      if (type === 'dom.drag' && typeof params?.to === 'string' && params.to) tracker.note(sessionId, { type, params: { selector: params.to }, origin, ok, error, durationMs, at });
+      // A drag also counts against its drop target (see expandDragTargets), unless source and target match.
+      if (type === 'dom.drag' && typeof params?.to === 'string' && params.to
+        && !(typeof params?.selector === 'string' && normalizeSelector(params.to) === normalizeSelector(params.selector))) {
+        tracker.note(sessionId, { type, params: { selector: params.to }, origin, ok, error, durationMs, at });
+      }
       const target = frictionTarget(type, params, origin);
       if (!target) return null;
       const key = targetKey(type, target);
@@ -952,11 +960,12 @@ export function buildKnownIssueCandidates(actions, { matchKnownIssues = () => []
     const firstLine = String(a.error).split('\n')[0];
     const normalized = normalizeErrorText(firstLine);
     if (!normalized) continue;
-    const g = groups.get(normalized) ?? { normalized, sample: firstLine, count: 0, sessionIds: new Set(), types: new Set(), selectors: new Map() };
+    const g = groups.get(normalized) ?? { normalized, sample: firstLine, count: 0, sessionIds: new Set(), types: new Set(), selectors: new Map(), intents: [] };
     g.count += 1;
     g.sessionIds.add(a.session_id);
     g.types.add(a.type);
     if (typeof a.params?.selector === 'string') g.selectors.set(a.params.selector, (g.selectors.get(a.params.selector) ?? 0) + 1);
+    if (typeof a.intent === 'string' && a.intent.trim() && g.intents.length < 3 && !g.intents.includes(a.intent.trim())) g.intents.push(a.intent.trim());
     groups.set(normalized, g);
   }
   return [...groups.values()]
@@ -980,7 +989,7 @@ export function buildKnownIssueCandidates(actions, { matchKnownIssues = () => []
         draft: {
           id: `candidate-${signature.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'unnamed'}`,
           signature,
-          description: `TODO: root cause. Seen ${g.count}x across ${g.sessionIds.size} session(s)${topSelectors.length ? `, e.g. ${topSelectors.join(', ')}` : ''}.`,
+          description: `TODO: root cause. Seen ${g.count}x across ${g.sessionIds.size} session(s)${topSelectors.length ? `, e.g. ${topSelectors.join(', ')}` : ''}${g.intents.length ? `. Context: "${g.intents[0].slice(0, 120)}"` : ''}.`,
           remediation: 'TODO',
         },
       };
@@ -998,8 +1007,20 @@ export function parseSnoozeUntil(text, now = Date.now()) {
   const s = String(text ?? '').trim();
   const rel = /^(\d+)\s*([mhdw])$/i.exec(s);
   let at = null;
-  if (rel) at = now + Number(rel[1]) * SNOOZE_UNIT_MS[rel[2].toLowerCase()];
-  else if (/^\d{4}-\d{2}-\d{2}/.test(s) && !Number.isNaN(Date.parse(s))) at = Date.parse(s);
+  if (rel) {
+    at = now + Number(rel[1]) * SNOOZE_UNIT_MS[rel[2].toLowerCase()];
+  } else {
+    const dm = /^(\d{4})-(\d{2})-(\d{2})(?:$|T)/.exec(s);
+    if (dm && !Number.isNaN(Date.parse(s))) {
+      const y = Number(dm[1]);
+      const m = Number(dm[2]);
+      const d = Number(dm[3]);
+      const check = new Date(Date.UTC(y, m - 1, d));
+      if (check.getUTCFullYear() === y && check.getUTCMonth() === m - 1 && check.getUTCDate() === d) {
+        at = Date.parse(s);
+      }
+    }
+  }
   if (at === null) throw new Error('for must be a span like 30m, 12h, 2d, 1w - or a date like 2026-12-31');
   if (at <= now) throw new Error('that time has already passed');
   if (at - now > SNOOZE_MAX_DAYS * 86400e3) throw new Error(`a snooze is at most ${SNOOZE_MAX_DAYS} days - mark it fixed, or capture it as a known issue, if it is longer than that`);

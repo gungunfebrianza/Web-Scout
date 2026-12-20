@@ -92,10 +92,11 @@ export function renderCapabilitiesMarkdown() {
     lines.push(`| ${s.id}${s.family ? ` _(${s.family})_` : ''} | ${cell(s.http)} | ${cell(s.cli)} | ${cell(mcpOf(s))} | ${cell(s.dashboard)} |`);
   }
   lines.push('');
-  const why = SURFACES.filter((s) => s.cliWhy || s.dashboardWhy);
+  const why = SURFACES.filter((s) => s.httpWhy || s.cliWhy || s.dashboardWhy);
   if (why.length) {
     lines.push('## Why a surface is empty', '');
     for (const s of why) {
+      if (s.httpWhy) lines.push(`- **${s.id}** - no HTTP route: ${s.httpWhy}`);
       if (s.cliWhy) lines.push(`- **${s.id}** - no CLI command: ${s.cliWhy}`);
       if (s.dashboardWhy) lines.push(`- **${s.id}** - no dashboard control: ${s.dashboardWhy}`);
     }

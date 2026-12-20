@@ -45,19 +45,27 @@ const file = (name) => path.join(scratchRoot(), name);
 const hostScanOff = () => process.env.WEBSCOUT_NO_HOST_SCAN === '1';
 
 // ---- primitives ------------------------------------------------------------------------
-async function dirSizeAsync(dir) {
+async function dirSizeAsync(dir, concurrency = 16) {
   let bytes = 0;
   const stack = [dir];
   while (stack.length) {
     const d = stack.pop();
     let entries = [];
     try { entries = await fs.promises.readdir(d, { withFileTypes: true }); } catch { continue; }
-    await Promise.all(entries.map(async (e) => {
+    const files = [];
+    for (const e of entries) {
+      if (e.isSymbolicLink()) continue;
       const p = path.join(d, e.name);
-      if (e.isSymbolicLink()) return;
-      if (e.isDirectory()) { stack.push(p); return; }
-      try { bytes += (await fs.promises.lstat(p)).size; } catch { /* vanished */ }
-    }));
+      if (e.isDirectory()) stack.push(p);
+      else files.push(p);
+    }
+    for (let i = 0; i < files.length; i += concurrency) {
+      const slice = files.slice(i, i + concurrency);
+      const sizes = await Promise.all(slice.map(async (p) => {
+        try { return (await fs.promises.lstat(p)).size; } catch { return 0; }
+      }));
+      for (const s of sizes) bytes += s;
+    }
   }
   return bytes;
 }
@@ -98,11 +106,15 @@ export function freeDisk(dir = scratchRoot()) {
 
 // Returns a human warning when the disk that holds the scratch root is low, else null. Used before a browser
 // launch (a fresh profile is ~8 MB slim, hundreds of MB on a bad day) and by "crv preflight".
-export function lowDiskWarning({ dir = scratchRoot(), minFreeGb = Number(process.env.WEBSCOUT_MIN_FREE_GB) || THRESHOLDS.freeGb.warn } = {}) {
+export function lowDiskWarning({ dir = scratchRoot(), minFreeGb } = {}) {
+  const rawEnv = process.env.WEBSCOUT_MIN_FREE_GB;
+  const envVal = rawEnv !== undefined && rawEnv !== '' ? Number(rawEnv) : NaN;
+  const threshold = minFreeGb !== undefined ? Number(minFreeGb) : (Number.isFinite(envVal) ? envVal : THRESHOLDS.freeGb.warn);
+  if (!(threshold > 0)) return null;
   const d = freeDisk(dir);
   if (!d) return null;
   const gb = d.freeBytes / GB;
-  return gb < minFreeGb ? `only ${gb.toFixed(1)} GB free on the drive holding ${dir} (warn below ${minFreeGb} GB) - a browser launch needs a scratch profile there; run "scratch status" / "scratch cleanup --dry-run"` : null;
+  return gb < threshold ? `only ${gb.toFixed(1)} GB free on the drive holding ${dir} (warn below ${threshold} GB) - a browser launch needs a scratch profile there; run "scratch status" / "scratch cleanup --dry-run"` : null;
 }
 
 // ---- snapshot --------------------------------------------------------------------------
@@ -142,9 +154,13 @@ export function findOrphanBrowsers(procs, { baseDir = scratchRoot() } = {}) {
     const udd = userDataDir(p.commandLine);
     if (!udd) continue;
     const name = path.basename(udd);
-    if (name.startsWith('webscout-crv-tab-profile-')) continue;
     if (norm(path.dirname(udd)) !== base || !PREFIXES.some((x) => name.startsWith(x))) continue;
     const marker = readMarker(udd);
+    if (name.startsWith('webscout-crv-tab-profile-')) {
+      // Operator CRV tabs are never orphans unless headless AND explicitly marked with a dead owner.
+      if (marker?.pid && !isPidAlive(marker.pid)) out.push({ pid: p.pid, ppid: p.ppid, dir: name, reason: 'owner dead' });
+      continue;
+    }
     if (marker?.pid) {
       if (!isPidAlive(marker.pid)) out.push({ pid: p.pid, ppid: p.ppid, dir: name, reason: 'owner dead' });
     } else if (!isPidAlive(p.ppid)) {
@@ -338,14 +354,16 @@ export function cleanupScratch({ dryRun = true, confirm = false, dirs = null, ba
 export async function killOrphans({ pids = null, baseDir = scratchRoot() } = {}) {
   const orphans = findOrphanBrowsers(await listBrowserProcessesAsync(), { baseDir });
   const want = Array.isArray(pids) && pids.length ? new Set(pids.map(Number)) : null;
+  const targets = orphans.filter((o) => !want || want.has(o.pid));
   const killed = [];
-  for (const o of orphans) {
-    if (want && !want.has(o.pid)) continue;
-    // Re-verify process still exists and is a web-scout browser before killing (guards PID reuse).
-    const fresh = findOrphanBrowsers(await listBrowserProcessesAsync(), { baseDir });
-    if (!fresh.some((f) => f.pid === o.pid && f.dir === o.dir)) continue;
-    killTree(o.pid);
-    killed.push(o.pid);
+  if (targets.length) {
+    // Re-verify once right before killing (O(1) OS scan instead of N+1 scans) to guard PID reuse.
+    const freshKeys = new Set(findOrphanBrowsers(await listBrowserProcessesAsync(), { baseDir }).map((f) => `${f.pid}:${f.dir}`));
+    for (const o of targets) {
+      if (!freshKeys.has(`${o.pid}:${o.dir}`)) continue;
+      killTree(o.pid);
+      killed.push(o.pid);
+    }
   }
   resetHostHealthCache();
   return { killed, requested: want ? [...want] : 'all', skipped: want ? [...want].filter((p) => !killed.includes(p)) : [] };

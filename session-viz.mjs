@@ -34,9 +34,23 @@
 import { MUTATING_TYPES } from './command-registry.mjs';
 import { baselineTokens } from './token-estimate.mjs';
 
+const VIZ_MUTATING_TYPES = new Set([...MUTATING_TYPES, 'fs.patch']);
+const isMutating = (type) => VIZ_MUTATING_TYPES.has(type);
+
 const toMs = (iso) => {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : null;
+};
+const safeIso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+const minOf = (arr, fn, fallback = Infinity) => {
+  let m = fallback;
+  for (const x of arr) { const v = fn(x); if (v < m) m = v; }
+  return m;
+};
+const maxOf = (arr, fn, fallback = -Infinity) => {
+  let m = fallback;
+  for (const x of arr) { const v = fn(x); if (v > m) m = v; }
+  return m;
 };
 const clip = (s, n) => {
   const str = String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -77,21 +91,23 @@ function ascending(actions) {
 // every real action into one pixel. The gap is still counted, as idle rather than thinking.
 export const DEFAULT_COLLAPSE_GAP_MS = 60_000;
 
-export function buildSwimlane(actions, { collapseGapMs = DEFAULT_COLLAPSE_GAP_MS } = {}) {
-  const rows = ascending(actions).filter((a) => toMs(a.started_at) !== null);
+export function buildSwimlane(actions, { collapseGapMs = DEFAULT_COLLAPSE_GAP_MS, preSorted = false } = {}) {
+  const rows = (preSorted ? actions : ascending(actions)).filter((a) => toMs(a.started_at) !== null);
   if (!rows.length) {
     return { origin: null, span: 0, lanes: [], bars: [], gaps: [], segments: [], stats: { busyMs: 0, thinkMs: 0, idleMs: 0, thinkShare: 0, longestGaps: [] } };
   }
-  const origin = Math.min(...rows.map((a) => toMs(a.started_at)));
+  const origin = minOf(rows, (a) => toMs(a.started_at));
   const laneNames = [];
+  const laneIndex = new Map();
   const bars = rows.map((a) => {
     const agent = a.agent_name ?? 'default';
-    if (!laneNames.includes(agent)) laneNames.push(agent);
+    let li = laneIndex.get(agent);
+    if (li === undefined) { li = laneNames.length; laneNames.push(agent); laneIndex.set(agent, li); }
     const start = toMs(a.started_at) - origin;
     const ended = toMs(a.ended_at);
     const dur = Math.max(0, Number.isFinite(a.duration_ms) ? a.duration_ms : (ended !== null ? ended - toMs(a.started_at) : 0));
     return {
-      id: a.id, lane: laneNames.indexOf(agent), type: a.type, ok: !!a.ok,
+      id: a.id, lane: li, type: a.type, ok: !!a.ok,
       t0: start, t1: Math.max(start + dur, ended !== null ? ended - origin : 0), ms: dur,
       ...(a.intent ? { why: clip(a.intent, 160) } : {}),
     };
@@ -118,7 +134,7 @@ export function buildSwimlane(actions, { collapseGapMs = DEFAULT_COLLAPSE_GAP_MS
 
   // Time axis: union of every busy interval, with any gap between them wider than collapseGapMs
   // turned into a collapsed segment the renderer draws at fixed width.
-  const span = Math.max(...bars.map((b) => b.t1));
+  const span = maxOf(bars, (b) => b.t1, 0);
   const union = bars.map((b) => [b.t0, b.t1]).sort((a, b) => a[0] - b[0]);
   const segments = [];
   let segStart = 0;
@@ -186,8 +202,10 @@ function buildSteps(rows) {
 function finishStep(step) {
   const rows = step.rows;
   const primary = rows.find((r) => !isInternal(r)) ?? rows[0];
-  const started = Math.min(...rows.map((r) => toMs(r.started_at) ?? Infinity));
-  const ended = Math.max(...rows.map((r) => toMs(r.ended_at) ?? toMs(r.started_at) ?? 0));
+  const rawStarted = minOf(rows, (r) => toMs(r.started_at) ?? Infinity, Infinity);
+  const started = Number.isFinite(rawStarted) ? rawStarted : 0;
+  const rawEnded = maxOf(rows, (r) => toMs(r.ended_at) ?? toMs(r.started_at) ?? -Infinity, -Infinity);
+  const ended = Number.isFinite(rawEnded) ? rawEnded : started;
   const withIntent = rows.find((r) => r.intent);
   return {
     id: primary.id,
@@ -201,7 +219,7 @@ function finishStep(step) {
     target: targetOf(primary.params),
     ok: rows.every((r) => !!r.ok),
     error: rows.find((r) => !r.ok)?.error ?? null,
-    mutating: rows.some((r) => !isInternal(r) && MUTATING_TYPES.has(r.type)),
+    mutating: rows.some((r) => !isInternal(r) && isMutating(r.type)),
     waiting: WAIT_TYPES.has(primary.type),
     t0: started, t1: ended, ms: Math.max(0, ended - started),
     intent: withIntent?.intent ?? null,
@@ -218,8 +236,8 @@ function classify(step, episode) {
 
 const PHASE_LABEL = { explore: 'Explore', wait: 'Wait', change: 'Change', 'change+verify': 'Change + verify' };
 
-export function buildEpisodes(actions, { idleSplitMs = DEFAULT_EPISODE_IDLE_MS, snapshots = [], goal = null } = {}) {
-  const steps = buildSteps(ascending(actions));
+export function buildEpisodes(actions, { idleSplitMs = DEFAULT_EPISODE_IDLE_MS, snapshots = [], goal = null, preSorted = false, prebuiltSteps = null } = {}) {
+  const steps = prebuiltSteps ? prebuiltSteps.map((s) => ({ ...s })) : buildSteps(preSorted ? actions : ascending(actions));
   const snapshotByAction = new Map();
   for (const s of snapshots) if (s.action_id != null) snapshotByAction.set(s.action_id, s.id);
 
@@ -319,7 +337,7 @@ function shapeEpisode(ep, index, snapshotByAction) {
     title: narrated ? narrated.why.text : `${PHASE_LABEL[kind] ?? kind}${topTarget ? ` · ${topTarget}` : ''}`,
     titleSource: narrated ? narrated.why.source : 'inferred',
     t0: first.t0, t1: last.t1, ms: Math.max(0, last.t1 - first.t0),
-    startedAt: new Date(first.t0).toISOString(),
+    startedAt: safeIso(first.t0),
     counts: {
       steps: ep.steps.length, actions: ep.steps.reduce((n, s) => n + s.actionIds.length, 0), failed: ep.failed,
       mutations: ep.steps.filter((s) => s.mutating).length, reads: ep.steps.filter((s) => !s.mutating).length,
@@ -372,8 +390,8 @@ function countsSummary(fromCounts, toCounts) {
   return out;
 }
 
-export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } = {}) {
-  const acts = ascending(actions);
+export function buildStateMachine({ actions = [], snapshots = [], diffs = [], preSorted = false } = {}) {
+  const acts = preSorted ? actions : ascending(actions);
   const snaps = [...snapshots].sort((a, b) => a.id - b.id);
   const empty = { nodes: [], edges: [], path: [], current: null, preSnapshotActions: acts.length, stats: { snapshots: snaps.length, nodes: 0, edges: 0, revisits: 0, noChangeTransitions: 0, noopMutations: 0 }, insights: [], truncatedNodes: 0 };
   if (!snaps.length) return empty;
@@ -442,7 +460,7 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
   const edges = new Map();
   const noopMutationIds = [];
   const countRead = (node, a) => {
-    if (NOISE_TYPES.has(a.type) || isInternal(a) || MUTATING_TYPES.has(a.type)) return;
+    if (NOISE_TYPES.has(a.type) || isInternal(a) || isMutating(a.type)) return;
     node.reads.count += 1;
     node.reads.types[a.type] = (node.reads.types[a.type] ?? 0) + 1;
   };
@@ -454,7 +472,7 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
     const mutations = [];
     for (const a of between) {
       if (NOISE_TYPES.has(a.type) || isInternal(a)) continue;
-      if (MUTATING_TYPES.has(a.type)) mutations.push({ id: a.id, type: a.type, ok: !!a.ok, target: targetOf(a.params) });
+      if (isMutating(a.type)) mutations.push({ id: a.id, type: a.type, ok: !!a.ok, target: targetOf(a.params) });
       else countRead(from, a);
     }
     const key = `${from.id}>${to.id}`;
@@ -476,7 +494,7 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
       const saved = diffByPair.get(`${snaps[i].id}>${snaps[i + 1].id}`)
         ?? (snaps[i].content_hash && snaps[i + 1].content_hash ? diffByHashPair.get(`${snaps[i].content_hash}>${snaps[i + 1].content_hash}`) : undefined);
       const source = saved ? 'diff' : 'counts';
-      addSummary(edge.summary, saved ?? countsSummary(snaps[i].counts, snaps[i + 1].counts));
+      addSummary(edge.summary, saved ?? countsSummary(from.counts, to.counts));
       // One edge can aggregate several transitions; say so when they were not all measured alike.
       edge.summarySource = edge.summarySource === 'none' ? source : (edge.summarySource === source ? source : 'mixed');
     }
@@ -485,7 +503,9 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
   const lastNode = snapNode.get(snaps[snaps.length - 1].id);
   for (const a of acts.slice(pos[snaps.length - 1].after)) countRead(lastNode, a);
 
-  let edgeList = [...edges.values()].map((e) => ({ ...e, totals: totalsOf(e.summary) }));
+  const allEdges = [...edges.values()].map((e) => ({ ...e, totals: totalsOf(e.summary) }));
+  const noChangeTransitions = allEdges.filter((e) => e.noChange).reduce((n, e) => n + e.count, 0);
+  let edgeList = allEdges;
   let shownNodes = nodes;
   let truncatedNodes = 0;
   if (nodes.length > MAX_NODES) {
@@ -503,7 +523,6 @@ export function buildStateMachine({ actions = [], snapshots = [], diffs = [] } =
     if (seenStates.has(id) && path[i - 1] !== id) revisits += 1;
     seenStates.add(id);
   }
-  const noChangeTransitions = edgeList.filter((e) => e.noChange).reduce((n, e) => n + e.count, 0);
   const insights = [];
   if (noopMutationIds.length) {
     insights.push(`${noopMutationIds.length} successful write call(s) ran between two identical snapshots - the state did not change: ${noopMutationIds.slice(0, 5).map((m) => `#${m.id} ${m.type}`).join(', ')}${noopMutationIds.length > 5 ? ', …' : ''}`);
@@ -526,8 +545,8 @@ const PAGE_PARTICIPANT = 'page';
 // One lifeline per agent plus "the page", in strict call order (not time-scaled - that's the
 // swimlane's job). Each message is a call/return pair: distinct value even for a single agent,
 // since it reads as a request/response log rather than a Gantt chart.
-export function buildSequence(actions) {
-  const rows = ascending(actions).filter((a) => !NOISE_TYPES.has(a.type) && !isInternal(a));
+export function buildSequence(actions, { preSorted = false } = {}) {
+  const rows = (preSorted ? actions : ascending(actions)).filter((a) => !NOISE_TYPES.has(a.type) && !isInternal(a));
   const agents = [];
   const messages = rows.map((a, i) => {
     const agent = a.agent_name ?? 'default';
@@ -535,7 +554,7 @@ export function buildSequence(actions) {
     return {
       id: a.id, seq: i + 1, agent, type: a.type, target: targetOf(a.params), ok: !!a.ok,
       ms: Number.isFinite(a.duration_ms) ? a.duration_ms : 0,
-      mutating: MUTATING_TYPES.has(a.type),
+      mutating: isMutating(a.type),
       ...(a.intent ? { why: clip(a.intent, 140) } : {}),
     };
   });
@@ -549,11 +568,11 @@ export function buildSequence(actions) {
 
 // What the session paid for and got nothing from: a failed call (retried or not), a re-read whose
 // answer had not changed, a write that ran but changed nothing (from buildStateMachine, when given).
-export function buildWaste(actions, { stateMachine = null } = {}) {
-  const steps = buildSteps(ascending(actions));
+export function buildWaste(actions, { stateMachine = null, preSorted = false, prebuiltSteps = null } = {}) {
+  const steps = prebuiltSteps ?? buildSteps(preSorted ? actions : ascending(actions));
   let openChain = null;
   const retryChains = [];
-  const dupSeen = new Map(); // paramsKey+type -> { firstId, resultHash }
+  const dupSeen = new Map(); // agent::type::paramsKey -> { firstId, resultHash }
   const dupEntries = new Map(); // firstId -> entry
   for (const step of steps) {
     if (openChain && openChain.type === step.type && openChain.paramsKey === step.paramsKey) {
@@ -568,8 +587,12 @@ export function buildWaste(actions, { stateMachine = null } = {}) {
       retryChains.push(openChain);
       openChain = null;
     }
-    if (!step.mutating && step.ok) {
-      const key = step.paramsKey + step.type;
+    if (step.mutating) {
+      // A mutation invalidates prior read baselines for this agent (re-reading after a write is verification, not waste).
+      const prefix = `${step.agent}::`;
+      for (const k of dupSeen.keys()) if (k.startsWith(prefix)) dupSeen.delete(k);
+    } else if (step.ok) {
+      const key = `${step.agent}::${step.type}::${step.paramsKey}`;
       const prevSeen = dupSeen.get(key);
       const isDup = prevSeen && prevSeen.resultHash && step.resultHash && prevSeen.resultHash === step.resultHash;
       if (isDup) {
@@ -592,7 +615,7 @@ export function buildWaste(actions, { stateMachine = null } = {}) {
   const wastedCalls = wastedRetryCalls + wastedDupCalls + noop.length;
   const totalCalls = steps.length;
   return {
-    totals: { calls: totalCalls, wastedCalls, wastedMs, wastePct: totalCalls ? wastedCalls / totalCalls : 0 },
+    totals: { calls: totalCalls, wastedCalls, wastedMs, wastePct: totalCalls ? Math.min(1, wastedCalls / totalCalls) : 0 },
     // A chain of length 1 is a failure nobody retried - still wasted, just not a "retry" in the
     // literal sense; kept in the same list rather than a separate bucket nobody would check.
     retries: retryChains.map((c) => ({ type: c.type, target: c.target, error: c.error ? clip(c.error, 100) : null, attempts: c.attempts, resolvedId: c.resolvedId, resolvedOk: c.resolvedOk, ms: c.ms })),
@@ -606,8 +629,8 @@ export function buildWaste(actions, { stateMachine = null } = {}) {
 // Delivered bytes (db.mjs's own COALESCE(delivered_bytes, LENGTH(result_json), byte_length, 0) -
 // the same figure the token-report ledger books) grouped by type and by agent, plus the single
 // most expensive calls - an icicle chart's numbers without committing to a fixed depth of nesting.
-export function buildCostBreakdown(actions, { topN = 12 } = {}) {
-  const rows = ascending(actions).filter((a) => !NOISE_TYPES.has(a.type) && !isInternal(a));
+export function buildCostBreakdown(actions, { topN = 12, preSorted = false } = {}) {
+  const rows = (preSorted ? actions : ascending(actions)).filter((a) => !NOISE_TYPES.has(a.type) && !isInternal(a));
   const byType = new Map();
   const byAgent = new Map();
   let totalBytes = 0;
@@ -634,11 +657,11 @@ export function buildCostBreakdown(actions, { topN = 12 } = {}) {
 // Call type x time bucket, within THIS session - where in the timeline failures clustered. The
 // dashboard's other "Failure heatmap" panel is type x the last 15 SESSIONS; this is the per-session
 // complement built from the same actions rows as everything else here.
-export function buildFailureHeatmap(actions, { buckets = 20, topTypes = 8 } = {}) {
-  const rows = ascending(actions).filter((a) => !NOISE_TYPES.has(a.type) && !isInternal(a) && toMs(a.started_at) !== null);
+export function buildFailureHeatmap(actions, { buckets = 20, topTypes = 8, preSorted = false } = {}) {
+  const rows = (preSorted ? actions : ascending(actions)).filter((a) => !NOISE_TYPES.has(a.type) && !isInternal(a) && toMs(a.started_at) !== null);
   if (!rows.length) return { origin: null, bucketMs: 0, buckets: 0, rowTypes: [], cells: [], totals: { calls: 0, failed: 0, failRate: 0 }, worst: null };
-  const origin = Math.min(...rows.map((a) => toMs(a.started_at)));
-  const end = Math.max(...rows.map((a) => toMs(a.ended_at) ?? toMs(a.started_at)));
+  const origin = minOf(rows, (a) => toMs(a.started_at));
+  const end = maxOf(rows, (a) => toMs(a.ended_at) ?? toMs(a.started_at));
   const bucketMs = Math.max(1000, Math.ceil((end - origin + 1) / buckets));
   const counts = new Map();
   for (const a of rows) counts.set(a.type, (counts.get(a.type) ?? 0) + 1);
@@ -778,7 +801,7 @@ export function diffCausality(actionsA = [], actionsB = []) {
 // -------------------------------------------------------------- route / page FSM
 
 function routeOf(href) {
-  try { const u = new URL(href); return `${u.pathname}${u.hash || ''}` || '/'; } catch { return clip(href, 60); }
+  try { const u = new URL(href); return `${u.pathname}${u.search || ''}${u.hash || ''}` || '/'; } catch { return clip(href, 60); }
 }
 
 // Same shape as buildStateMachine (nodes are distinct states, edges are transitions between them),
@@ -791,11 +814,11 @@ export function buildRouteMachine(clicks = []) {
   const nodeByKey = new Map();
   const nodes = [];
   const NODE_ID_CAP = 20;
-  const ensure = (href, clickId) => {
+  const ensure = (href, clickId, countVisit) => {
     const key = routeOf(href);
     let n = nodeByKey.get(key);
     if (!n) { n = { id: `r${nodes.length + 1}`, index: nodes.length + 1, route: key, sample: href, visits: 0, actionIds: [] }; nodes.push(n); nodeByKey.set(key, n); }
-    n.visits += 1;
+    if (countVisit) n.visits += 1;
     // Every click that touched this page (arrived at it or left from it) - capped, just enough
     // evidence for a dashboard click on a node to jump to a real action row.
     if (clickId != null && !n.actionIds.includes(clickId) && n.actionIds.length < NODE_ID_CAP) n.actionIds.push(clickId);
@@ -804,8 +827,12 @@ export function buildRouteMachine(clicks = []) {
   const edges = new Map();
   const path = [];
   for (const c of navs) {
-    const from = ensure(c.hrefBefore, c.id);
-    const to = ensure(c.href, c.id);
+    const fromKey = routeOf(c.hrefBefore);
+    const prevNodeId = path.length ? path[path.length - 1] : null;
+    const fromExisting = nodeByKey.get(fromKey);
+    const fromIsNewSegment = !prevNodeId || !fromExisting || fromExisting.id !== prevNodeId;
+    const from = ensure(c.hrefBefore, c.id, fromIsNewSegment);
+    const to = ensure(c.href, c.id, true);
     if (!path.length) path.push(from.id);
     path.push(to.id);
     const key = `${from.id}>${to.id}`;
@@ -831,26 +858,28 @@ export function buildRouteMachine(clicks = []) {
 // --------------------------------------------------------------------- all
 
 export function buildSessionViz({ session = null, actions = [], snapshots = [], diffs = [], clicks = [], limit = null } = {}) {
-  const episodes = buildEpisodes(actions, { snapshots, goal: session?.goal ?? null });
-  const stateMachine = buildStateMachine({ actions, snapshots, diffs });
+  const sorted = ascending(actions);
+  const prebuiltSteps = buildSteps(sorted);
+  const episodes = buildEpisodes(sorted, { snapshots, goal: session?.goal ?? null, preSorted: true, prebuiltSteps });
+  const stateMachine = buildStateMachine({ actions: sorted, snapshots, diffs, preSorted: true });
   return {
     sessionId: session?.id ?? null,
     generatedAt: new Date().toISOString(),
     // The row set was capped to the newest N; nodes/edges that need older actions are approximate.
     truncated: Number.isFinite(limit) && limit > 0 && actions.length >= limit,
-    swimlane: buildSwimlane(actions),
+    swimlane: buildSwimlane(sorted, { preSorted: true }),
     episodes,
     stateMachine,
-    sequence: buildSequence(actions),
-    waste: buildWaste(actions, { stateMachine }),
-    costTree: buildCostBreakdown(actions),
-    failureHeatmap: buildFailureHeatmap(actions),
+    sequence: buildSequence(sorted, { preSorted: true }),
+    waste: buildWaste(sorted, { stateMachine, preSorted: true, prebuiltSteps }),
+    costTree: buildCostBreakdown(sorted, { preSorted: true }),
+    failureHeatmap: buildFailureHeatmap(sorted, { preSorted: true }),
     causality: buildCausality(episodes),
     // Separate from `causality` above on purpose (see buildRecordedRepairEdges' own comment) - keyed
     // by raw action id, not episode step id, and genuinely recorded rather than pattern-inferred.
     // Free to compute here: `actions` is already loaded for everything else in this payload, so a
     // session with no self-repair-loop activity just gets an empty array, no extra fetch either way.
-    recordedRepairEdges: buildRecordedRepairEdges(actions),
+    recordedRepairEdges: buildRecordedRepairEdges(sorted),
     routeMachine: buildRouteMachine(clicks),
   };
 }

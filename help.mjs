@@ -102,7 +102,9 @@ export function helpTopic(parsed, topic, sub) {
   if (!blocks.length) return null;
   if (sub) {
     const wanted = String(sub).toLowerCase();
-    blocks = blocks.filter((b) => b.sub === wanted || (b.kind === 'command' && b.lines[0].toLowerCase().includes(`${t} ${wanted}`)));
+    const escaped = `${t} ${wanted}`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const boundaryRe = new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`);
+    blocks = blocks.filter((b) => b.sub === wanted || (b.kind === 'command' && boundaryRe.test(b.lines[0].toLowerCase())));
     if (!blocks.length) return null;
   }
   return blocks.map((b) => b.text).join('\n');

@@ -40,7 +40,14 @@ export function readManifest(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return { entries: [] }; }
 }
 export function writeManifest(file, manifest) {
-  fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2));
+  try {
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 export const HOST = process.env.WEBSCOUT_HOST || '127.0.0.1';
@@ -153,21 +160,26 @@ function warnCacheRecord(key) {
 const AUTOSTART_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const AUTOSTART_COOLDOWN_MS = 30000;
 let lastAutostartAt = 0;
+let autostartInFlight = null;
 
 const isConnectionRefused = (err) => (err?.cause?.code ?? err?.code) === 'ECONNREFUSED';
 
 async function autostartRelay() {
   if (process.env.WEBSCOUT_NO_AUTOSTART === '1' || !AUTOSTART_HOSTS.has(HOST)) return null;
+  if (autostartInFlight) return autostartInFlight;
   if (Date.now() - lastAutostartAt < AUTOSTART_COOLDOWN_MS) return null;
   lastAutostartAt = Date.now();
-  try {
-    const started = await startRelay({ port: PORT, host: HOST, env: { WEBSCOUT_AUTO_CALIBRATE: '1' } });
-    if (started.started) {
-      recordRelayEvent(PORT, { kind: 'autostart', pid: started.pid ?? null });
-      return started;
-    }
-  } catch { /* fall through to the ordinary unreachable error */ }
-  return null;
+  autostartInFlight = (async () => {
+    try {
+      const started = await startRelay({ port: PORT, host: HOST, env: { WEBSCOUT_AUTO_CALIBRATE: '1' } });
+      if (started.started) {
+        recordRelayEvent(PORT, { kind: 'autostart', pid: started.pid ?? null });
+        return started;
+      }
+    } catch { /* fall through to the ordinary unreachable error */ }
+    return null;
+  })();
+  try { return await autostartInFlight; } finally { autostartInFlight = null; }
 }
 
 // A relay runs the code it booted with: an edit to relay.mjs, db.mjs or the reply pipeline is
@@ -220,21 +232,25 @@ export async function ensureFreshRelayForNewSession() {
   return { checked: true, restarted: true, stale, pid: result.start?.pid };
 }
 
-export async function request(method, pathName, body, { autostart = true } = {}) {
-  const opts = { method };
-  if (body !== undefined) {
-    opts.headers = { 'Content-Type': 'application/json' };
-    opts.body = JSON.stringify(body);
-  }
+export async function request(method, pathName, body, { autostart = true, timeoutMs = 120000 } = {}) {
+  const buildOpts = () => {
+    const opts = { method };
+    if (timeoutMs > 0) opts.signal = AbortSignal.timeout(timeoutMs);
+    if (body !== undefined) {
+      opts.headers = { 'Content-Type': 'application/json' };
+      opts.body = JSON.stringify(body);
+    }
+    return opts;
+  };
   let res;
   try {
-    res = await fetch(`${BASE}${pathName}`, opts);
+    res = await fetch(`${BASE}${pathName}`, buildOpts());
   } catch (err) {
     const started = isConnectionRefused(err) && autostart ? await autostartRelay() : null;
     if (!started) throw new Error(`cannot reach the web-scout relay at ${BASE} - is it running? Start it with "node tools/web-scout/cli.mjs relay start". (${err.message})`);
     emitNote(`the relay was not running - started a fresh one (pid ${started.pid}, log ${started.log}). Open tabs reconnect within a few seconds; the active session is kept in the database. Set WEBSCOUT_NO_AUTOSTART=1 to disable this.`, 'relay-autostart');
     try {
-      res = await fetch(`${BASE}${pathName}`, opts);
+      res = await fetch(`${BASE}${pathName}`, buildOpts());
     } catch (retryErr) {
       throw new Error(`started a relay at ${BASE} but it still cannot be reached (${retryErr.message}) - see ${started.log}`);
     }
@@ -382,7 +398,10 @@ export async function netHistory({ sessionId, filter, minDuration, sort, limit }
   }
   const qs = !filter && minDuration === undefined && sort !== 'duration' && limit !== undefined ? `?limit=${Number(limit)}` : '';
   let entries = await request('GET', `/sessions/${id}/net${qs}`);
-  entries = entries.map((e) => ({ ...e, durationMs: (Date.parse(e.ended_at) - Date.parse(e.started_at)) || null }));
+  entries = entries.map((e) => {
+    const d = Date.parse(e.ended_at) - Date.parse(e.started_at);
+    return { ...e, durationMs: Number.isFinite(d) ? d : null };
+  });
   if (filter) entries = entries.filter((e) => (e.url ?? '').includes(filter));
   if (minDuration !== undefined) entries = entries.filter((e) => (e.durationMs ?? 0) >= Number(minDuration));
   if (sort === 'duration') entries = entries.slice().sort((a, b) => (b.durationMs ?? 0) - (a.durationMs ?? 0));
@@ -486,10 +505,10 @@ export async function checkFreshFiles({ agent, files, maxFiles = 10 } = {}) {
   let targets = Array.isArray(files) && files.length ? files : null;
   if (!targets) {
     try {
-      const r = spawnSync('git', ['status', '--porcelain'], { encoding: 'utf8', timeout: 5000 });
+      const r = spawnSync('git', ['-c', 'core.quotepath=false', 'status', '--porcelain'], { encoding: 'utf8', timeout: 5000 });
       targets = (r.stdout ?? '')
         .split('\n')
-        .map((line) => line.slice(3).trim().replace(/^.* -> /, ''))
+        .map((line) => line.slice(3).trim().replace(/^.* -> /, '').replace(/^"(.*)"$/, '$1'))
         .filter((f) => f && /\.(js|mjs|css|html)$/i.test(f) && fs.existsSync(f))
         .slice(0, maxFiles);
     } catch {
@@ -590,7 +609,14 @@ export async function waitForReconnect({ agent, timeoutMs } = {}) {
   const initialConnectedAt = initialAgent?.connectedAt ?? null;
   const initialLoadId = initialAgent?.loadId ?? null;
   while (Date.now() - start < limit) {
-    const { agents, detail } = await request('GET', '/agents');
+    let agents;
+    let detail;
+    try {
+      ({ agents, detail } = await request('GET', '/agents'));
+    } catch {
+      await new Promise((r) => setTimeout(r, 150));
+      continue;
+    }
     const present = agents.includes(target);
     const currentAgent = detail?.find((a) => a.name === target) ?? null;
     const connectedAtNow = currentAgent?.connectedAt ?? null;
@@ -713,7 +739,7 @@ export async function runSuite(steps, { continueOnError = false, agent } = {}) {
         outcome = { ok: r.passed, detail: r };
       } else if (step.type === 'diff-golden') {
         if (!step.name || !step.idB) throw new Error('diff-golden step requires "name" and "idB"');
-        const memoKey = `${step.name}::${step.idB}`;
+        const memoKey = `${step.name}::${step.idB}::${step.expectClean === false ? 'any' : 'clean'}`;
         const memoized = diffGoldenCache.get(memoKey);
         if (memoized) {
           outcome = { ok: memoized.ok, detail: { ...memoized.detail, ranFromWithinSuiteCache: true } };

@@ -14,10 +14,22 @@
 // results, HTML = dom.query outerHTML) and from README.md (prose). Without
 // --write it only prints what it measured.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { estimatorInfo } from './token-estimate.mjs';
+
+function writeFileAtomic(file, content) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  try {
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MODEL = 'claude-haiku-4-5-20251001';
@@ -61,16 +73,26 @@ export async function calibrateKinds({ samples, countTokens }) {
   return { kinds, detail };
 }
 
-export function makeApiCounter({ apiKey, model = DEFAULT_MODEL, fetchImpl = fetch } = {}) {
+export function makeApiCounter({ apiKey, model = DEFAULT_MODEL, fetchImpl = fetch, timeoutMs = 15000 } = {}) {
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY is not set - token counting needs it');
   return async function countTokens(text) {
     const res = await fetchImpl('https://api.anthropic.com/v1/messages/count_tokens', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
       body: JSON.stringify({ model, messages: [{ role: 'user', content: text }] }),
+      ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     });
-    const body = await res.json();
-    if (!res.ok || typeof body.input_tokens !== 'number') throw new Error(`count_tokens failed (${res.status}): ${JSON.stringify(body).slice(0, 200)}`);
+    let raw = '';
+    let body = null;
+    if (typeof res.text === 'function') {
+      raw = await res.text();
+      try { body = JSON.parse(raw); } catch { /* non-JSON error body */ }
+    } else if (typeof res.json === 'function') {
+      try { body = await res.json(); } catch { /* non-JSON error body */ }
+    }
+    if (!res.ok || typeof body?.input_tokens !== 'number') {
+      throw new Error(`count_tokens failed (${res.status}): ${(body ? JSON.stringify(body) : raw).slice(0, 200)}`);
+    }
     return body.input_tokens;
   };
 }
@@ -78,6 +100,8 @@ export function makeApiCounter({ apiKey, model = DEFAULT_MODEL, fetchImpl = fetc
 // Draws samples from what this tool actually produced. `get` is the relay client's request().
 export async function gatherSamples({ get, maxPerKind = 20, readmePath = path.join(__dirname, 'README.md') }) {
   const samples = { json: [], html: [], prose: [] };
+  const seenJson = new Set();
+  const seenHtml = new Set();
   let sessions = [];
   try { sessions = (await get('GET', '/sessions')).slice(0, 6); } catch { /* relay not running - prose only */ }
   for (const s of sessions) {
@@ -86,10 +110,16 @@ export async function gatherSamples({ get, maxPerKind = 20, readmePath = path.jo
     try { actions = await get('GET', `/sessions/${s.id}/actions?full=1&limit=300`); } catch { continue; }
     for (const a of actions) {
       if (!a.ok || a.result == null) continue;
-      const text = JSON.stringify(a.result);
-      if (text.length >= 200 && samples.json.length < maxPerKind) samples.json.push(text.slice(0, 6000));
-      const html = a.type === 'dom.query' && typeof a.result?.outerHTML === 'string' ? a.result.outerHTML : null;
-      if (html && html.length >= 200 && samples.html.length < maxPerKind) samples.html.push(html.slice(0, 6000));
+      const text = JSON.stringify(a.result).slice(0, 6000);
+      if (text.length >= 200 && samples.json.length < maxPerKind && !seenJson.has(text)) {
+        seenJson.add(text);
+        samples.json.push(text);
+      }
+      const html = a.type === 'dom.query' && typeof a.result?.outerHTML === 'string' ? a.result.outerHTML.slice(0, 6000) : null;
+      if (html && html.length >= 200 && samples.html.length < maxPerKind && !seenHtml.has(html)) {
+        seenHtml.add(html);
+        samples.html.push(html);
+      }
     }
   }
   try {
@@ -125,7 +155,14 @@ async function main() {
   console.log(JSON.stringify(out, null, 2));
   if (!Object.keys(kinds).length) { console.error('nothing calibrated - not enough samples (start a few sessions first).'); process.exitCode = 1; return; }
   if (write) {
-    fs.writeFileSync(CALIBRATION_PATH, `${JSON.stringify(out, null, 2)}\n`, 'utf8');
+    const prev = estimatorInfo();
+    const isComplete = KINDS.every((k) => Boolean(kinds[k]));
+    if (!isComplete && prev.status === 'calibrated' && !args.includes('--force')) {
+      console.error(`refusing to overwrite complete calibration with partial result (${Object.keys(kinds).join(', ')}); pass --force to override.`);
+      process.exitCode = 1;
+      return;
+    }
+    writeFileAtomic(CALIBRATION_PATH, `${JSON.stringify(out, null, 2)}\n`);
     console.error(`wrote ${CALIBRATION_PATH}`);
   } else {
     console.error('dry run - pass --write to store these ratios.');

@@ -18,12 +18,22 @@ function mdEscapeBlock(v) {
 // instead of nested <div>s. `id` is a step's primary action id (see session-viz.mjs's shapeEpisode);
 // childrenOf keys are the same ids, so a plain object lookup (numeric id, string key - JS coerces)
 // walks it without needing a Map.
-function causalityLines(viz, id, depth, out, nodeMap) {
+function causalityLines(viz, id, depth, out, nodeMap, visited = new Set()) {
+  if (depth > 50 || visited.has(id)) return;
   const node = nodeMap.get(id);
   if (!node) return;
+  visited.add(id);
   const kind = node.causedBy ? ` _(${node.causedBy.kind})_` : '';
   out.push(`${'  '.repeat(depth)}- #${node.id} ${mdEscapeCell(node.type)}${node.target ? ` ${mdEscapeCell(node.target)}` : ''}${node.ok ? '' : ' **FAILED**'}${kind}`);
-  for (const childId of viz.causality.childrenOf[id] ?? []) causalityLines(viz, childId, depth + 1, out, nodeMap);
+  for (const childId of viz.causality.childrenOf[id] ?? []) causalityLines(viz, childId, depth + 1, out, nodeMap, visited);
+}
+
+function chronologicalOrder(list) {
+  if (!Array.isArray(list) || list.length < 2) return list ?? [];
+  const firstId = Number(list[0]?.id);
+  const lastId = Number(list[list.length - 1]?.id);
+  if (Number.isFinite(firstId) && Number.isFinite(lastId) && firstId > lastId) return list.slice().reverse();
+  return list;
 }
 
 // Text/table form of the round-2 dashboard visualizations (session-viz.mjs) - swimlane/state
@@ -122,15 +132,32 @@ function buildVizSection(viz) {
   return lines;
 }
 
-export function buildReportMarkdown({ session, actions, snapshots, diffs, qa, console: consoleEntries, net, verityRuns, tokenReport, repeatedActionLoops, viz, knownIssues, knownIssuesCheckError, friction }) {
+export function buildReportMarkdown({ session, actions = [], snapshots = [], diffs = [], qa = [], console: consoleEntries = [], net = [], verityRuns = [], tokenReport, repeatedActionLoops, viz, knownIssues, knownIssuesCheckError, friction }) {
   const lines = [];
-  lines.push(`# Web-scout Session Report: ${session.goal}`);
+  lines.push(`# Web-scout Session Report: ${mdEscapeCell(session.goal)}`);
   lines.push('');
   lines.push(`- **Session:** #${session.id} (${session.status})`);
-  if (session.tags?.length) lines.push(`- **Tags:** ${session.tags.map((t) => `\`${t}\``).join(', ')}`);
-  if (session.context) lines.push(`- **Context:** ${session.context}`);
+  if (session.tags?.length) lines.push(`- **Tags:** ${session.tags.map((t) => `\`${mdEscapeCell(t)}\``).join(', ')}`);
+  if (session.context) lines.push(`- **Context:** ${mdEscapeBlock(session.context)}`);
   lines.push(`- **Started:** ${session.started_at}${session.ended_at ? `\n- **Ended:** ${session.ended_at}` : ''}`);
   if (session.strict_crv) lines.push('- **Strict-CRV mode:** enabled (every dom.click/dom.fill/eval/idb.put/idb.delete auto-snapshotted before and after)');
+
+  // Executive verdict: one-line summary of session health at the top of the report.
+  const failedActions = (actions ?? []).filter((a) => !a.ok).length;
+  const failedVerity = (verityRuns ?? []).filter((v) => v.passed === false).length;
+  const consoleErrCount = (consoleEntries ?? []).filter((c) => /error|uncaught|unhandledrejection/i.test(c.level || '')).length;
+  const netErrCount = (net ?? []).filter((n) => (n.status != null && n.status >= 400) || n.error).length;
+  const wastePct = viz?.waste?.totals ? Math.round(viz.waste.totals.wastePct * 100) : null;
+  const verdictStatus = failedActions === 0 && failedVerity === 0 && consoleErrCount === 0 && netErrCount === 0 ? 'CLEAN' : 'ISSUES FOUND';
+  const verdictParts = [
+    `${(actions ?? []).length} action(s) (${failedActions} failed)`,
+    ...(consoleErrCount ? [`${consoleErrCount} console error(s)`] : []),
+    ...(netErrCount ? [`${netErrCount} failed request(s)`] : []),
+    ...(verityRuns?.length ? [`${verityRuns.length - failedVerity}/${verityRuns.length} Verity pass`] : []),
+    ...(tokenReport?.totalEstTokens ? [`~${tokenReport.totalEstTokens} est. tokens`] : []),
+    ...(wastePct !== null && wastePct > 0 ? [`${wastePct}% waste`] : []),
+  ];
+  lines.push(`- **Verdict:** **${verdictStatus}** — ${verdictParts.join(' · ')}`);
   lines.push('');
 
   lines.push('## Actions');
@@ -138,11 +165,24 @@ export function buildReportMarkdown({ session, actions, snapshots, diffs, qa, co
   if (!actions.length) {
     lines.push('_No actions recorded._');
   } else {
-    lines.push('| # | Time | Agent | Type | Result | Duration (ms) |');
-    lines.push('|---|---|---|---|---|---|');
-    const chronological = actions.slice().reverse();
+    const chronological = chronologicalOrder(actions);
+    const whyMap = viz?.episodes?.why ?? {};
+    const hasWhy = chronological.some((a) => a.intent || whyMap[a.id]?.[0]);
+    if (hasWhy) {
+      lines.push('| # | Time | Agent | Type | Why | Result | Duration (ms) |');
+      lines.push('|---|---|---|---|---|---|---|');
+    } else {
+      lines.push('| # | Time | Agent | Type | Result | Duration (ms) |');
+      lines.push('|---|---|---|---|---|---|');
+    }
     for (const a of chronological) {
-      lines.push(`| ${a.id} | ${a.started_at} | ${a.agent_name ?? 'default'} | ${mdEscapeCell(a.type)} | ${a.ok ? 'ok' : `FAIL: ${mdEscapeCell(a.error)}`} | ${a.duration_ms ?? ''} |`);
+      const whyText = a.intent || whyMap[a.id]?.[0] || '';
+      const resultCol = a.ok ? 'ok' : `FAIL: ${mdEscapeCell(a.error)}`;
+      if (hasWhy) {
+        lines.push(`| ${a.id} | ${a.started_at} | ${mdEscapeCell(a.agent_name ?? 'default')} | ${mdEscapeCell(a.type)} | ${mdEscapeCell(whyText)} | ${resultCol} | ${a.duration_ms ?? ''} |`);
+      } else {
+        lines.push(`| ${a.id} | ${a.started_at} | ${mdEscapeCell(a.agent_name ?? 'default')} | ${mdEscapeCell(a.type)} | ${resultCol} | ${a.duration_ms ?? ''} |`);
+      }
     }
   }
   lines.push('');
@@ -231,9 +271,9 @@ export function buildReportMarkdown({ session, actions, snapshots, diffs, qa, co
   } else {
     lines.push('| ID | Time | Agent | Counts |');
     lines.push('|---|---|---|---|');
-    for (const s of snapshots) {
+    for (const s of chronologicalOrder(snapshots)) {
       const summary = Object.entries(s.counts).filter(([, n]) => n > 0).map(([k, n]) => `${k}:${n}`).join(', ') || '(all empty)';
-      lines.push(`| ${s.id} | ${s.taken_at} | ${s.agent_name ?? 'default'} | ${mdEscapeCell(summary)} |`);
+      lines.push(`| ${s.id} | ${s.taken_at} | ${mdEscapeCell(s.agent_name ?? 'default')} | ${mdEscapeCell(summary)} |`);
     }
   }
   lines.push('');
@@ -245,7 +285,7 @@ export function buildReportMarkdown({ session, actions, snapshots, diffs, qa, co
   } else {
     lines.push('| ID | From → To | Summary |');
     lines.push('|---|---|---|');
-    for (const d of diffs) {
+    for (const d of chronologicalOrder(diffs)) {
       const summary = Object.entries(d.summary).map(([store, c]) => `${store}: +${c.added}/-${c.removed}/~${c.changed}`).join(', ') || '(no change)';
       lines.push(`| ${d.id} | ${d.snapshot_from_id} → ${d.snapshot_to_id} | ${mdEscapeCell(summary)} |`);
     }
@@ -259,8 +299,9 @@ export function buildReportMarkdown({ session, actions, snapshots, diffs, qa, co
   } else {
     lines.push('| Time | Agent | Level | Message |');
     lines.push('|---|---|---|---|');
-    for (const c of consoleEntries) {
-      lines.push(`| ${c.occurred_at} | ${c.agent_name} | ${c.level} | ${mdEscapeCell(c.message)} |`);
+    for (const c of chronologicalOrder(consoleEntries)) {
+      const ki = c.knownIssue ? ` _[known issue: ${mdEscapeCell(c.knownIssue.id)}]_` : '';
+      lines.push(`| ${c.occurred_at} | ${mdEscapeCell(c.agent_name)} | ${mdEscapeCell(c.level)} | ${mdEscapeCell(c.message)}${ki} |`);
     }
   }
   lines.push('');
@@ -272,8 +313,9 @@ export function buildReportMarkdown({ session, actions, snapshots, diffs, qa, co
   } else {
     lines.push('| Time | Agent | Via | Method | URL | Status |');
     lines.push('|---|---|---|---|---|---|');
-    for (const n of net) {
-      lines.push(`| ${n.occurred_at} | ${n.agent_name} | ${n.via} | ${n.method} | ${mdEscapeCell(n.url)} | ${n.status ?? (n.error ? `ERROR: ${mdEscapeCell(n.error)}` : '')} |`);
+    for (const n of chronologicalOrder(net)) {
+      const ki = n.knownIssue ? ` _[known issue: ${mdEscapeCell(n.knownIssue.id)}]_` : '';
+      lines.push(`| ${n.occurred_at} | ${mdEscapeCell(n.agent_name)} | ${mdEscapeCell(n.via)} | ${mdEscapeCell(n.method)} | ${mdEscapeCell(n.url)} | ${n.status ?? (n.error ? `ERROR: ${mdEscapeCell(n.error)}` : '')}${ki} |`);
     }
   }
   lines.push('');
@@ -287,7 +329,7 @@ export function buildReportMarkdown({ session, actions, snapshots, diffs, qa, co
   } else {
     lines.push('| ID | Label | Result | Steps (pass/fail) | Imported |');
     lines.push('|---|---|---|---|---|');
-    for (const v of verityRuns) {
+    for (const v of chronologicalOrder(verityRuns)) {
       const outcome = v.passed === null ? 'unknown' : (v.passed ? 'PASS' : 'FAIL');
       lines.push(`| ${v.id} | ${mdEscapeCell(v.label)} | ${outcome} | ${v.passed_count}/${v.step_count} (${v.failed_count} failed) | ${v.imported_at} |`);
     }

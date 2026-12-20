@@ -5,14 +5,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from './scratch.mjs';
 import { startTestRelay, connectFakeAgent } from './test-relay.mjs';
-import { diffCausality } from './session-viz.mjs';
+import { buildSessionViz, diffCausality, buildRouteMachine } from './session-viz.mjs';
+import { buildReportMarkdown } from './report.mjs';
 import { parseExpect, evaluateExpectations, diffToExpect, briefRow } from './crv-verify.mjs';
 import { buildPrompt } from './ai.mjs';
-import { buildRelapses, buildKnownIssueCandidates } from './friction.mjs';
+import { buildRelapses, buildKnownIssueCandidates, buildSelectorFriction, parseSnoozeUntil } from './friction.mjs';
 import { errorNotice } from './notices.mjs';
 import { buildVerityScenarioStub } from './client.mjs';
 import { sizeOf } from './read-shape.mjs';
 import { createReadPipeline } from './read-pipeline.mjs';
+import { parseUsage, helpTopic } from './help.mjs';
 
 const testRoot = tmpDir('webscout-hc-');
 const dbPath = path.join(testRoot, 'test.db');
@@ -23,11 +25,14 @@ fs.mkdirSync(outsideDir, { recursive: true });
 const repairConfigPath = path.join(testRoot, 'self-repair-config.json');
 fs.writeFileSync(repairConfigPath, JSON.stringify({ enabled: false, scopeDir, history: [] }, null, 2));
 
+const calPath = path.join(testRoot, 'token-calibration.json');
 process.env.WEBSCOUT_DB_PATH = dbPath;
 process.env.WEBSCOUT_REPAIR_CONFIG_PATH = repairConfigPath;
+process.env.WEBSCOUT_TOKEN_CALIBRATION = calPath;
 
 const dbApi = await import('./db.mjs');
 const repair = await import('./self-repair.mjs');
+const tokenEst = await import('./token-estimate.mjs');
 
 after(() => {
   try { dbApi.closeDb(); } catch { /* ignore */ }
@@ -92,7 +97,9 @@ test('session-viz: diffCausality matches identical cross-session edges despite d
 });
 
 test('crv-verify: strict parseExpect validation, briefRow truncation marker, and diffToExpect round-trip', () => {
-  assert.throws(() => parseExpect([{ store: 'notes', added: '1' }]), /non-negative finite number/);
+  assert.throws(() => parseExpect([{ store: 'notes', added: '1' }]), /non-negative integer/);
+  assert.throws(() => parseExpect([{ store: 'notes', added: 1.5 }]), /non-negative integer/);
+  assert.throws(() => parseExpect([{ store: 'notes', unchanged: true, added: 1 }]), /cannot combine/);
   assert.throws(() => parseExpect([{ store: 'notes', unchanged: 'yes' }]), /boolean/);
   assert.throws(() => parseExpect('notes:+1,notes:+2'), /duplicate expectation/);
   assert.throws(() => parseExpect('notes:~1~2'), /duplicate changed/);
@@ -291,8 +298,181 @@ test('relay live: CSP headers on /dashboard, diff toExpect, action-scoped crv ru
     const ended = await api('POST', `/sessions/${sid}/end`, { manifestPath: mf });
     assert.equal(ended.json.ok, true);
     assert.ok(ended.json.result.warnings?.some((w) => w.includes('leftover-manifest.json')));
+
+    // Wave 5 security guards: non-JSON POST -> 415, cross-origin Origin -> 403, primitive JSON -> 400, file:// AI URL -> 400
+    const ct415 = await fetch(`${baseUrl}/sessions`, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: 'hi' });
+    assert.equal(ct415.status, 415);
+    const csrf403 = await fetch(`${baseUrl}/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+      body: JSON.stringify({ goal: 'x' }),
+    });
+    assert.equal(csrf403.status, 403);
+    const prim400 = await fetch(`${baseUrl}/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify([1, 2, 3]),
+    });
+    assert.equal(prim400.status, 400);
+    const badCfg = await api('PUT', '/config', { aiBackendUrl: 'file:///etc/passwd' });
+    assert.equal(badCfg.status, 400);
+
+    // Wave 5: GET /friction/check?failOn=verity fails when an imported Verity run has passed: 0
+    const verityImp = await api('POST', '/verity/import', {
+      sessionId: sid,
+      label: 'checkout-gate',
+      result: { passed: false, steps: [{ name: 's1', passed: false }] },
+    });
+    assert.equal(verityImp.json.ok, true);
+    const verityChk = await api('GET', '/friction/check?failOn=verity');
+    assert.equal(verityChk.json.ok, true);
+    assert.equal(verityChk.json.result.ok, false);
+    assert.ok(verityChk.json.result.counts.verity >= 1);
+
+    // Wave 7: cleanup validates session existence up front
+    const missingCleanup = await api('POST', '/sessions/999999/cleanup', { stores: ['notes'], keysByStore: { notes: ['k1'] } });
+    assert.equal(missingCleanup.status, 404);
   } finally {
     tab.close();
     await relay.stop();
   }
+});
+
+test('Wave 5-8: ai buildPrompt accepts real buildSessionViz output, centers on focusActionId/#id, and compacts snapshots', () => {
+  const session = { id: 42, goal: 'verify long flow', context: 'automated' };
+  const actions = Array.from({ length: 40 }, (_, i) => ({
+    id: i + 1,
+    type: i === 10 ? 'dom.click' : 'dom.query',
+    ok: i === 10 ? 0 : 1,
+    error: i === 10 ? 'Element not found: #target-10' : null,
+    params: { selector: `#el-${i}` },
+    result: i === 10 ? null : { found: true },
+    started_at: new Date(Date.parse('2026-01-01T00:00:00Z') + i * 1000).toISOString(),
+    duration_ms: 15,
+  }));
+  const realViz = buildSessionViz({ session, actions, snapshots: [], diffs: [], consoleEntries: [], netEntries: [] });
+  const { user_prompt } = buildPrompt({
+    session,
+    actions,
+    snapshots: [{ id: 1, taken_at: '2026-01-01T00:00:00Z', counts: { emptyStore: 0, notes: 1 }, byte_size: 42 }],
+    diffs: [],
+    question: 'Why did #11 fail?',
+    viz: realViz,
+    consoleErrors: [{ level: 'error', message: 'Boom', occurred_at: '2026-01-01T00:00:10Z' }],
+    verityRuns: [{ id: 1, label: 'smoke', passed: 0, passed_count: 2, failed_count: 1 }],
+  });
+  const parsed = JSON.parse(user_prompt);
+  assert.ok(parsed.actions.some((a) => a.id === 11), 'question referencing #11 must center window around action 11');
+  assert.equal(parsed.snapshots[0].counts.notes, 1);
+  assert.equal(Object.hasOwn(parsed.snapshots[0].counts, 'emptyStore'), false, 'zero-count stores stripped');
+  assert.equal(parsed.consoleErrors[0].ts, '2026-01-01T00:00:10Z');
+  assert.equal(parsed.verityRuns[0].failCount, 1);
+
+  const byFocus = JSON.parse(buildPrompt({
+    session, actions, snapshots: [], diffs: [], question: 'explain this failure', focusActionId: 5, viz: realViz,
+  }).user_prompt);
+  assert.ok(byFocus.actions.some((a) => a.id === 5), 'explicit focusActionId must be included in slice');
+});
+
+test('Wave 5-7: db pruneOldResults preserves delivered_bytes, findRedundantCalls skips pruned rows, searchActions works', () => {
+  const s = dbApi.startSession({ goal: 'prune + search test', context: 'automated' });
+  const t0 = '2020-01-01T00:00:00.000Z';
+  const t1 = '2020-01-01T00:00:00.010Z';
+  const a1 = dbApi.logAction({ sessionId: s.id, type: 'dom.query', params: { selector: '#search-needle-xyz' }, result: { found: true, text: 'hello' }, ok: true, startedAt: t0, endedAt: t1 });
+  const a2 = dbApi.logAction({ sessionId: s.id, type: 'dom.query', params: { selector: '#search-needle-xyz' }, result: { found: true, text: 'hello' }, ok: true, startedAt: t0, endedAt: t1 });
+  const beforePrune = dbApi.findRedundantCalls(s.id);
+  assert.ok(beforePrune.length >= 1);
+
+  // End session so pruneOldResults (which skips active sessions) can prune its 2020-dated rows
+  dbApi.endSession(s.id);
+  const old = dbApi.pruneOldResults({ days: 7, dryRun: false });
+  assert.ok(old.actions >= 2);
+  const afterA1 = dbApi.getActionById(a1);
+  assert.ok(afterA1.delivered_bytes > 0, 'delivered_bytes backfilled before nulling result');
+  assert.equal(dbApi.findRedundantCalls(s.id).length, 0, 'pruned rows must not be counted as redundant duplicates');
+
+  const hits = dbApi.searchActions('search-needle-xyz', { limit: 10 });
+  assert.ok(hits.some((h) => h.actionId === a1 && h.sessionId === s.id));
+});
+
+test('Wave 5-7: friction integrity, notice fix, help boundary, viz route/fs.patch, report verdict/cycles, calibration hot-reload', () => {
+  // notices repair-disabled points to PUT /repair/config
+  const n = errorNotice({ status: 403, message: 'self-repair is disabled on this relay' });
+  assert.ok(n.next.some((st) => st.http === 'PUT /repair/config' && st.body?.enabled === true));
+
+  // parseSnoozeUntil rejects calendar rollover dates
+  assert.throws(() => parseSnoozeUntil('2026-02-31'), /must be a span|date/i);
+
+  // self-drag does not double-count, and failed retries do not double-count wastedTokens
+  const dragActions = [
+    { id: 1, session_id: 1, type: 'dom.drag', ok: false, error: 'Element not found', params: { selector: '#card', to: '#card' }, started_at: '2026-01-01T00:00:00Z' },
+    { id: 2, session_id: 1, type: 'dom.drag', ok: false, error: 'Element not found', params: { selector: '#card', to: '#card' }, started_at: '2026-01-01T00:00:05Z' },
+  ];
+  const sf = buildSelectorFriction(dragActions, { minFails: 2 });
+  assert.equal(sf.length, 1);
+  assert.equal(sf[0].failCount, 2, 'self-drag should count once per action, not twice');
+
+  // buildRelapses ignores verity runs with passed === null
+  const rel = buildRelapses(
+    [{ key: 'verity::smoke', type: 'verity', selector: 'smoke', resolved_at: '2026-01-01T00:00:00Z' }],
+    [],
+    { verityRuns: [{ id: 1, session_id: 1, label: 'smoke', passed: null, imported_at: '2026-01-02T00:00:00Z' }] },
+  );
+  assert.equal(rel.length, 0);
+
+  // helpTopic boundary: `help dom click` must not include `dom click-wait`
+  const parsedUsage = parseUsage('Usage:\n  dom click <sel>     Click element\n  dom click-wait <s>  Click and wait\n');
+  const clickHelp = helpTopic(parsedUsage, 'dom', 'click');
+  assert.match(clickHelp, /dom click <sel>/);
+  assert.doesNotMatch(clickHelp, /dom click-wait/);
+
+  // session-viz: buildRouteMachine preserves query strings and single-counts intermediate nodes
+  const rm = buildRouteMachine([
+    { id: 1, hrefChanged: true, hrefBefore: 'http://127.0.0.1/app?tab=1', href: 'http://127.0.0.1/app?tab=2' },
+    { id: 2, hrefChanged: true, hrefBefore: 'http://127.0.0.1/app?tab=2', href: 'http://127.0.0.1/app?tab=3' },
+  ]);
+  const tab2 = rm.nodes.find((node) => node.route === '/app?tab=2');
+  assert.ok(tab2, 'query string preserved in route machine');
+  assert.equal(tab2.visits, 1, 'intermediate route visit counted once');
+
+  // session-viz: fs.patch classified as mutating in buildSessionViz waste/episodes
+  const vizPatch = buildSessionViz({
+    session: { id: 1, goal: 'repair' },
+    actions: [
+      { id: 1, type: 'dom.query', ok: 1, params: { selector: '#x' }, result: { found: false }, started_at: '2026-01-01T00:00:00Z' },
+      { id: 2, type: 'fs.patch', ok: 1, params: { file: 'a.js' }, result: { patched: true }, started_at: '2026-01-01T00:00:01Z' },
+      { id: 3, type: 'dom.query', ok: 1, params: { selector: '#x' }, result: { found: true }, started_at: '2026-01-01T00:00:02Z' },
+    ],
+    snapshots: [], diffs: [], consoleEntries: [], netEntries: [],
+  });
+  assert.equal(vizPatch.waste.totals.wastedCalls, 0, 'read after fs.patch must not be flagged as redundant');
+
+  // report.mjs: executive verdict + cycle safety + knownIssue annotation
+  const reportActions = [
+    { id: 1, type: 'dom.click', ok: 0, error: 'boom', params: { selector: '#x' }, started_at: '2026-01-01T00:00:00Z', duration_ms: 10 },
+    { id: 2, type: 'dom.click', ok: 1, params: { selector: '#y' }, started_at: '2026-01-01T00:00:01Z', duration_ms: 10 },
+  ];
+  const reportViz = buildSessionViz({ session: { id: 7, goal: 'test | pipe' }, actions: reportActions, snapshots: [], diffs: [], consoleEntries: [], netEntries: [] });
+  reportViz.causality = { ...reportViz.causality, edges: [{ from: 1, to: 2, kind: 'retry' }, { from: 2, to: 1, kind: 'retry' }] };
+  const md = buildReportMarkdown({
+    session: { id: 7, goal: 'test | pipe', status: 'ended', started_at: '2026-01-01T00:00:00Z', tags: ['smoke'] },
+    actions: reportActions,
+    snapshots: [],
+    diffs: [],
+    console: [{ level: 'error', message: 'TypeError', occurred_at: '2026-01-01T00:00:00Z', knownIssue: { id: 'ki-9' } }],
+    net: [],
+    viz: reportViz,
+  });
+  assert.match(md, /Verdict:/);
+  assert.match(md, /ki-9/);
+
+  // token-estimate.mjs: hot-reloads calibration file without resetCalibrationCache()
+  const v1 = { calibratedAt: new Date().toISOString(), source: 'test-v1', kinds: { json: { ratio: 3.1, low: 2.8, high: 3.4 }, html: { ratio: 3.0, low: 2.7, high: 3.3 }, prose: { ratio: 4.0, low: 3.6, high: 4.4 } } };
+  fs.writeFileSync(calPath, JSON.stringify(v1));
+  assert.equal(tokenEst.estimatorInfo().kinds.json.ratio, 3.1);
+  const v2 = { ...v1, source: 'test-v2-longer', kinds: { ...v1.kinds, json: { ratio: 3.7, low: 3.3, high: 4.1 } } };
+  fs.writeFileSync(calPath, JSON.stringify(v2));
+  const future = new Date(Date.now() + 2000);
+  fs.utimesSync(calPath, future, future);
+  assert.equal(tokenEst.estimatorInfo().kinds.json.ratio, 3.7, 'token-estimate hot-reloaded updated calibration file');
 });

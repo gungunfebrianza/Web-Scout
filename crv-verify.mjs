@@ -74,14 +74,18 @@ export function parseExpect(input) {
     const stray = Object.keys(e).filter((k) => !known.includes(k));
     if (stray.length) throw new Error(`expectation for "${e.store}" has unknown key(s) ${stray.join(', ')} (valid: ${known.slice(1).join(', ')})`);
     for (const nk of ['added', 'addedGte', 'addedLte', 'removed', 'changed']) {
-      if (e[nk] !== undefined && (typeof e[nk] !== 'number' || !Number.isFinite(e[nk]) || e[nk] < 0)) {
-        throw new Error(`expectation for "${e.store}": "${nk}" must be a non-negative finite number`);
+      if (e[nk] !== undefined && (typeof e[nk] !== 'number' || !Number.isInteger(e[nk]) || e[nk] < 0)) {
+        throw new Error(`expectation for "${e.store}": "${nk}" must be a non-negative integer`);
       }
     }
     if (e.unchanged !== undefined && typeof e.unchanged !== 'boolean') {
       throw new Error(`expectation for "${e.store}": "unchanged" must be a boolean`);
     }
-    const constrained = ['added', 'addedGte', 'addedLte', 'removed', 'changed'].some((k) => e[k] !== undefined) || e.unchanged === true;
+    const hasCountClause = ['added', 'addedGte', 'addedLte', 'removed', 'changed'].some((k) => e[k] !== undefined);
+    if (e.unchanged === true && hasCountClause) {
+      throw new Error(`expectation for "${e.store}" cannot combine "unchanged: true" with added/removed/changed counts`);
+    }
+    const constrained = hasCountClause || e.unchanged === true;
     if (!constrained) throw new Error(`expectation for "${e.store}" constrains nothing`);
     return e;
   });
@@ -126,9 +130,12 @@ export function evaluateExpectations(summary, expectations, { allowExtra = false
   return { passed, results, unexpected };
 }
 
+const safeJson = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? `${x}n` : x));
+
 const clip = (v, n = 60) => {
+  if (typeof v === 'bigint') return `${v}n`;
   if (typeof v === 'string') return v.length > n ? `${v.slice(0, n)}...(${v.length})` : v;
-  if (v && typeof v === 'object') { const s = JSON.stringify(v); return s.length > n ? `${s.slice(0, n)}...(${s.length})` : v; }
+  if (v && typeof v === 'object') { const s = safeJson(v); return s.length > n ? `${s.slice(0, n)}...(${s.length})` : v; }
   return v;
 };
 
@@ -145,7 +152,7 @@ export function changedFields(before, after) {
   const fields = {};
   const names = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]);
   for (const f of names) {
-    if (JSON.stringify(before?.[f]) !== JSON.stringify(after?.[f])) fields[f] = [clip(before?.[f], 40), clip(after?.[f], 40)];
+    if (safeJson(before?.[f]) !== safeJson(after?.[f])) fields[f] = [clip(before?.[f], 40), clip(after?.[f], 40)];
   }
   return fields;
 }
@@ -223,9 +230,13 @@ export function diffToExpect(summary, diff = null, { stores = null } = {}) {
     const addedRows = diff?.[store]?.added;
     if (Array.isArray(addedRows) && addedRows.length > 0 && addedRows[0] && typeof addedRows[0] === 'object') {
       const sample = addedRows[0];
-      const kp = typeof diff[store].keyPath === 'string' ? diff[store].keyPath : 'id';
-      if (sample[kp] !== undefined) {
+      const kp = diff[store].keyPath;
+      if (typeof kp === 'string' && !kp.includes('.') && sample[kp] !== undefined) {
         assertChecks.push({ store, where: { [kp]: sample[kp] }, count: 1 });
+      } else if (Array.isArray(kp) && kp.every((k) => typeof k === 'string' && !k.includes('.') && sample[k] !== undefined)) {
+        assertChecks.push({ store, where: Object.fromEntries(kp.map((k) => [k, sample[k]])), count: 1 });
+      } else if (!kp && sample.id !== undefined) {
+        assertChecks.push({ store, where: { id: sample.id }, count: 1 });
       } else {
         assertChecks.push({ store, countGte: addedRows.length });
       }

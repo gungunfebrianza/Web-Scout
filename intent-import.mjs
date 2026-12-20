@@ -19,6 +19,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 
 export const MAX_WHY_CHARS = 280;
 // A call with no narration of its own inherits the agent's last words if it is at most this many
@@ -166,6 +167,12 @@ export function matchCallsToActions(calls, actions, { skewMs = 250, openWindowMs
     .filter((c) => c.why && Number.isFinite(c.at))
     .map((c) => ({ ...c, _end: c.endAt ?? c.at + openWindowMs }))
     .sort((a, b) => a.at - b.at);
+  // Clamp open call windows (no endAt) so they never overlap the next tool call's start time.
+  for (let i = 0; i + 1 < usable.length; i += 1) {
+    if (usable[i].endAt === null && usable[i]._end > usable[i + 1].at) {
+      usable[i]._end = usable[i + 1].at;
+    }
+  }
   const sortedActions = [...actions]
     .map((a) => ({ a, t: Date.parse(a.started_at) }))
     .sort((x, y) => {
@@ -216,18 +223,29 @@ function safeList(dir) {
 // Transcript files written since `sinceMs`, newest first. Claude Code keeps one JSONL per
 // conversation under ~/.claude/projects/<project>/; Codex keeps one per run under
 // ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl.
-export function discoverTranscripts({ sinceMs = 0, homeDir = os.homedir(), limit = 6 } = {}) {
+export function discoverTranscripts({ sinceMs = 0, untilMs = Infinity, homeDir = os.homedir(), limit = 6 } = {}) {
   const found = [];
   const consider = (file, kind) => {
     try {
       const st = fs.statSync(file);
-      if (st.isFile() && st.mtimeMs >= sinceMs) found.push({ path: file, kind, mtimeMs: st.mtimeMs, bytes: st.size });
+      if (st.isFile() && st.mtimeMs >= sinceMs && st.mtimeMs <= untilMs) found.push({ path: file, kind, mtimeMs: st.mtimeMs, bytes: st.size });
     } catch { /* vanished between listing and stat */ }
   };
   const claudeRoot = path.join(homeDir, '.claude', 'projects');
   for (const proj of safeList(claudeRoot)) {
     if (!proj.isDirectory()) continue;
-    for (const f of safeList(path.join(claudeRoot, proj.name))) if (f.isFile() && f.name.endsWith('.jsonl')) consider(path.join(claudeRoot, proj.name, f.name), 'claude');
+    const projDir = path.join(claudeRoot, proj.name);
+    for (const f of safeList(projDir)) {
+      if (f.isFile() && f.name.endsWith('.jsonl')) {
+        consider(path.join(projDir, f.name), 'claude');
+      } else if (f.isDirectory()) {
+        // Also scan Claude Code subagents/*.jsonl directories under session folders.
+        const subDir = f.name === 'subagents' ? path.join(projDir, f.name) : path.join(projDir, f.name, 'subagents');
+        for (const sf of safeList(subDir)) {
+          if (sf.isFile() && sf.name.endsWith('.jsonl')) consider(path.join(subDir, sf.name), 'claude');
+        }
+      }
+    }
   }
   const walk = (dir, depth) => {
     for (const e of safeList(dir)) {
@@ -240,12 +258,34 @@ export function discoverTranscripts({ sinceMs = 0, homeDir = os.homedir(), limit
   return found.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit);
 }
 
-export function readTranscriptFile(file) {
+export function validateTranscriptPath(file) {
   if (!/\.jsonl$/i.test(file)) throw new Error(`not a .jsonl transcript: ${file}`);
   const st = fs.statSync(file);
   if (!st.isFile()) throw new Error(`not a file: ${file}`);
   if (st.size > MAX_TRANSCRIPT_BYTES) throw new Error(`transcript is ${(st.size / 1048576).toFixed(0)} MB - over the ${MAX_TRANSCRIPT_BYTES / 1048576} MB import limit`);
+  return st;
+}
+
+export function readTranscriptFile(file) {
+  validateTranscriptPath(file);
   return fs.readFileSync(file, 'utf8');
+}
+
+export async function streamTranscriptLines(file, onLine) {
+  validateTranscriptPath(file);
+  const stream = fs.createReadStream(file, { encoding: 'utf8' });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  let count = 0;
+  try {
+    for await (const raw of rl) {
+      onLine(raw);
+      count += 1;
+      if ((count & 255) === 0) await new Promise((r) => setImmediate(r));
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
 }
 
 // One entry point for the relay: parse each source, match against the session's actions, and

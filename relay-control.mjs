@@ -9,11 +9,23 @@
 // existed has no pidfile, so stopRelay falls back to asking the OS which
 // process is LISTENING on the port.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+function writeFileAtomic(file, content) {
+  const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  try {
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -27,7 +39,7 @@ export function pidfilePath(port) {
 
 export function writePidfile(port, info = {}) {
   try {
-    fs.writeFileSync(pidfilePath(port), JSON.stringify({ pid: process.pid, port, startedAt: new Date().toISOString(), ...info }), 'utf8');
+    writeFileAtomic(pidfilePath(port), JSON.stringify({ pid: process.pid, port, startedAt: new Date().toISOString(), ...info }));
   } catch { /* best-effort - a missing pidfile only costs the OS-lookup fallback */ }
 }
 
@@ -65,7 +77,7 @@ export function recordRelayEvent(port, event) {
     let lines = [];
     try { lines = fs.readFileSync(file, 'utf8').split(NL).filter(Boolean); } catch { /* first event */ }
     lines.push(JSON.stringify({ at: new Date().toISOString(), ...event }));
-    fs.writeFileSync(file, lines.slice(-EVENT_LOG_MAX_LINES).join(NL) + NL, 'utf8');
+    writeFileAtomic(file, lines.slice(-EVENT_LOG_MAX_LINES).join(NL) + NL);
   } catch { /* best effort - never blocks a start */ }
 }
 
@@ -148,9 +160,17 @@ export async function stopRelay({ port, host = '127.0.0.1' }) {
   } catch (err) {
     return { stopped: false, pid: found.pid, reason: `could not signal pid ${found.pid}: ${err.message}` };
   }
-  const gone = await waitFor(async () => !(await healthOk(base)), 5000);
+  let gone = await waitFor(async () => !pidAlive(found.pid) && !(await healthOk(base)), 3000);
+  if (!gone && pidAlive(found.pid) && process.platform !== 'win32') {
+    try { process.kill(found.pid, 'SIGKILL'); } catch { /* already gone */ }
+    gone = await waitFor(async () => !pidAlive(found.pid) && !(await healthOk(base)), 2000);
+  }
+  if (!gone) gone = !(await healthOk(base));
   if (!gone) return { stopped: false, pid: found.pid, reason: 'signalled the process but the relay still answers /health after 5s' };
-  try { fs.unlinkSync(pidfilePath(port)); } catch { /* fine */ }
+  try {
+    const cur = readPidfile(port);
+    if (cur && Number(cur.pid) === Number(found.pid)) fs.unlinkSync(pidfilePath(port));
+  } catch { /* fine */ }
   return { stopped: true, pid: found.pid, via: found.via };
 }
 
@@ -161,16 +181,26 @@ export async function startRelay({ port, host = '127.0.0.1', env = {}, logPath, 
   if (await healthOk(base)) return { started: false, reason: `a relay is already answering on ${base}`, pid: resolveRelayPid(port)?.pid };
   const log = logPath || process.env.WEBSCOUT_RELAY_LOG || path.join(os.tmpdir(), `webscout-relay-${port}.log`);
   const fd = fs.openSync(log, 'a');
-  const child = spawn(process.execPath, [script], {
-    cwd: path.dirname(script),
-    env: { ...process.env, WEBSCOUT_PORT: String(port), ...env },
-    detached: true,
-    stdio: ['ignore', fd, fd],
-    windowsHide: true,
-  });
+  let child;
+  try {
+    child = spawn(process.execPath, [script], {
+      cwd: path.dirname(script),
+      env: { ...process.env, WEBSCOUT_PORT: String(port), ...env },
+      detached: true,
+      stdio: ['ignore', fd, fd],
+      windowsHide: true,
+    });
+  } finally {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+  }
   child.unref();
   const up = await waitFor(() => healthOk(base), 15000);
-  if (!up) return { started: false, pid: child.pid, reason: `spawned pid ${child.pid} but ${base}/health never answered - see ${log}` };
+  if (!up) {
+    if (child.pid && pidAlive(child.pid)) {
+      try { process.kill(child.pid, process.platform === 'win32' ? undefined : 'SIGKILL'); } catch { /* already gone */ }
+    }
+    return { started: false, pid: child.pid, reason: `spawned pid ${child.pid} but ${base}/health never answered - see ${log}` };
+  }
   return { started: true, pid: child.pid, log };
 }
 
@@ -218,7 +248,7 @@ function readRegistry(registryPath) {
 }
 
 function writeRegistry(entries, registryPath) {
-  try { fs.writeFileSync(registryPath, entries.map((e) => JSON.stringify(e)).join('\n') + (entries.length ? '\n' : '')); } catch { /* best-effort ledger */ }
+  try { writeFileAtomic(registryPath, entries.map((e) => JSON.stringify(e)).join('\n') + (entries.length ? '\n' : '')); } catch { /* best-effort ledger */ }
 }
 
 // `dir` is the relay's own throwaway temp dir (test relays only) - null for the real relay, which

@@ -76,7 +76,8 @@ export function sessionsRoutes(d) {
         : undefined;
       const reviewDue = knownIssuesDue();
       const reviewNotice = reviewDue.length ? notices.makeNotice({ kind: 'review-due', level: 'warn', message: `${reviewDue.length} known issue(s) are past their review date: ${reviewDue.slice(0, 5).join(', ')}`, next: [notices.reviewCommand()] }) : null;
-      return { ...session, ...(reviewNotice ? { reviewNotice } : {}), ...(briefing ? { briefing } : {}), ...(budget ? { budget } : {}), ...(leanNote ? { leanProfile: leanNote } : {}), ...(macroAdoptionNote ? { macroAdoptionNote } : {}), ...(frictionNote ? { frictionNote } : {}), ...(frictionBriefing.length ? { frictionBriefing } : {}) };
+      const dbVersionDrift = briefing?.dbVersionDrift;
+      return { ...session, ...(reviewNotice ? { reviewNotice } : {}), ...(briefing ? { briefing } : {}), ...(dbVersionDrift ? { dbVersionDrift } : {}), ...(budget ? { budget } : {}), ...(leanNote ? { leanProfile: leanNote } : {}), ...(macroAdoptionNote ? { macroAdoptionNote } : {}), ...(frictionNote ? { frictionNote } : {}), ...(frictionBriefing.length ? { frictionBriefing } : {}) };
     },
   },
   {
@@ -317,6 +318,9 @@ export function sessionsRoutes(d) {
           ran.push({ index: step.index, type: step.type, ok: true });
           compared.push({ index: step.index, type: step.type, original, replay: { ok: true, durationMs: Date.now() - startedAt, result: out?.result ?? undefined } });
         } catch (err) {
+          if (MUTATING_TYPES.has(step.type) && (err?.status === 504 || /timed out/i.test(String(err?.message ?? '')))) {
+            bumpMutationCounter(session.id);
+          }
           ran.push({ index: step.index, type: step.type, ok: false, error: err.message });
           compared.push({ index: step.index, type: step.type, original, replay: { ok: false, error: err.message, durationMs: Date.now() - startedAt } });
           now = { index: step.index, type: step.type, error: err.message, errorClass: friction.classifyError(err.message) };
@@ -412,21 +416,40 @@ export function sessionsRoutes(d) {
     pattern: /^\/sessions\/(\d+)\/cleanup$/,
     handler: async (req, m) => {
       const sessionId = Number(m[1]);
+      dbApi.getSession(sessionId); // throws 'no such session' -> 404 if invalid
       const body = await readJsonBody(req);
       const agentName = body.agent || DEFAULT_AGENT;
       const summaryOnly = !!body.summary;
+      const pathValue = (obj, kp) => {
+        if (!obj || typeof obj !== 'object' || typeof kp !== 'string') return undefined;
+        if (kp in obj) return obj[kp];
+        if (!kp.includes('.')) return undefined;
+        let cur = obj;
+        for (const seg of kp.split('.')) {
+          if (cur == null || typeof cur !== 'object') return undefined;
+          cur = cur[seg];
+        }
+        return cur;
+      };
+      const extractKey = (row, kp) => (Array.isArray(kp) ? kp.map((k) => pathValue(row, k)) : pathValue(row, kp));
+      const bumpCleanupMutation = () => {
+        bumpMutationCounter(sessionId);
+        const cur = dbApi.getCurrentSession();
+        if (cur && cur.id !== sessionId) bumpMutationCounter(cur.id);
+      };
 
       if (body.sinceSnapshotId) {
         const baseline = dbApi.getSnapshot(Number(body.sinceSnapshotId));
         const stores = Object.keys(baseline.stores || {});
         const { result: freshResult, actionId: snapshotActionId } = await withLoggedAction(sessionId, 'idb.snapshot', { stores, via: 'cleanup', sinceSnapshotId: baseline.id }, () => dispatchCommand('idb.snapshot', { stores }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
         const freshSnap = dbApi.saveSnapshot({ sessionId, actionId: snapshotActionId, stores: freshResult.stores, agentName });
+        dbApi.setActionDelivered(snapshotActionId, 0);
         const diff = computeDiff(baseline.stores, freshResult.stores);
         const pending = [];
         const changedNotDeleted = [];
         for (const [store, d] of Object.entries(diff)) {
           for (const row of d.added) {
-            const key = Array.isArray(d.keyPath) ? d.keyPath.map((k) => row?.[k]) : row?.[d.keyPath];
+            const key = extractKey(row, d.keyPath);
             const keyIsUsable = Array.isArray(key) ? key.every((v) => v !== undefined) : key !== undefined;
             pending.push({ store, key: keyIsUsable ? key : undefined, row, keyPath: d.keyPath });
           }
@@ -474,7 +497,7 @@ export function sessionsRoutes(d) {
             }
           }
         }
-        if (deleted.length) bumpMutationCounter(sessionId);
+        if (deleted.length) bumpCleanupMutation();
         broadcastUpdate('action', sessionId);
         return {
           dryRun: false, mode: 'sinceSnapshotId', baselineSnapshotId: baseline.id, freshSnapshotId: freshSnap.id,
@@ -498,7 +521,7 @@ export function sessionsRoutes(d) {
         } else if (kind === 'putMany' && a.params?.store !== undefined && a.result?.keyPath !== undefined) {
           const kp = a.result.keyPath;
           for (const row of a.result.rows ?? []) {
-            const key = typeof kp === 'string' ? row?.[kp] : kp.map((k) => row?.[k]);
+            const key = extractKey(row, kp);
             if (key === undefined || (Array.isArray(key) && key.some((v) => v === undefined))) continue;
             state.set(`${a.params.store}::${JSON.stringify(key)}`, { store: a.params.store, key, live: true });
           }

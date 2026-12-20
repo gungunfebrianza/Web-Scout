@@ -3,6 +3,7 @@
 // with it. Everything the handlers need from the relay arrives in `d` (the relay owns the database, the live tracker
 // and the analytics caches); what is pure comes straight from friction.mjs. surfaces.test.mjs reads this file too.
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import * as friction from './friction.mjs';
 import * as notices from './notices.mjs';
 
@@ -28,9 +29,20 @@ export function frictionRoutes(d) {
     return { notice, steps };
   }
   function writeJsonAtomic(filePath, value) {
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
-    fs.renameSync(tmp, filePath);
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeSync(fd, `${JSON.stringify(value, null, 2)}\n`, 0, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw err;
+    }
   }
   // The renew / retire writer: find the entry, apply `change` to the list, and only write on confirm:true.
   function rewriteKnownIssues(body, change, verb) {
@@ -131,7 +143,7 @@ export function frictionRoutes(d) {
       const body = await readJsonBody(req);
       const confirm = body.confirm === true;
       const orphanState = confirm ? dbApi.pruneOrphanFrictionState() : null;
-      if (confirm) d.dropActionsMemo(); // rows and bodies are about to change under the memo
+      if (confirm) { d.dropActionsMemo(); d.dropAnalyticsCache(); } // rows and bodies are about to change under the memo
       let oldResults = null;
       let oldNotices = null;
       let oldReads = null;
@@ -141,6 +153,7 @@ export function frictionRoutes(d) {
         if (given(body.noticeDays)) oldNotices = dbApi.pruneOldNotices({ days: body.noticeDays, dryRun: !confirm });
         if (given(body.readDays)) oldReads = dbApi.pruneOldReadRows({ days: body.readDays, types: PRUNABLE_READ_TYPES ? [...PRUNABLE_READ_TYPES] : Object.entries(COMMAND_TYPES).filter(([, meta]) => !meta.mutating).map(([t]) => t), dryRun: !confirm });
       } catch (err) { throw new HttpError(400, err.message); }
+      if (confirm) broadcastUpdate('analytics', null);
       return {
         dryRun: !confirm,
         ...(orphanState !== null ? { orphanStateRowsRemoved: orphanState } : {}),
@@ -219,7 +232,7 @@ export function frictionRoutes(d) {
       const parsed = notices.parseHttpStep(notice.next[n - 1]);
       if (!parsed) throw new HttpError(400, `step ${n} (${step.label}) has no runnable HTTP form - run it yourself: ${step.cli}`);
       if (parsed.mutating && body.confirm !== true) return { ran: false, notice: { id: notice.id, kind: notice.kind, message: notice.message }, step, wouldRun: { method: parsed.method, path: parsed.path, body: parsed.body }, note: 'dry run - this step writes; repeat with confirm:true (CLI: --confirm) to run it' };
-      const res = await fetch(`http://${HOST}:${PORT}${parsed.path}`, { method: parsed.method, ...(parsed.method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(parsed.body) }) });
+      const res = await fetch(`http://${HOST}:${PORT}${parsed.path}`, { method: parsed.method, signal: AbortSignal.timeout(30000), ...(parsed.method === 'GET' ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(parsed.body) }) });
       let json;
       try { json = await res.json(); } catch { throw new HttpError(res.status || 502, `step ${n} returned non-JSON response (HTTP ${res.status})`); }
       return { ran: true, notice: { id: notice.id, kind: notice.kind, message: notice.message }, step, ok: json.ok === true, ...(json.ok ? { result: json.result } : { error: json.error }) };
@@ -331,9 +344,9 @@ export function frictionRoutes(d) {
           }
         }
         if (failOn.includes('verity')) {
-          for (const v of analytics.verityFailingLabels ?? []) {
+          for (const v of analytics.verityLabelsStillFailing ?? []) {
             if (snoozed.has(`verity::${v.label}`)) continue;
-            problems.push({ kind: 'verity', key: `verity::${v.label}`, message: `verity label "${v.label}" is still failing (${v.failCount} fail(s))` });
+            problems.push({ kind: 'verity', key: `verity::${v.label}`, message: `verity label "${v.label}" is still failing (${v.importCount ?? 1} failing run(s))` });
           }
         }
       }
@@ -400,7 +413,7 @@ export function frictionRoutes(d) {
     pattern: /^\/friction\/regressions$/,
     handler: async () => {
       let candidates = [];
-      try { candidates = computeAnalytics().knownIssueCandidates ?? []; } catch { /* best-effort */ }
+      try { candidates = getAnalytics().knownIssueCandidates ?? []; } catch { /* best-effort */ }
       let verityRuns = [];
       try { verityRuns = dbApi.listAllVerityRuns(); } catch { /* best-effort */ }
       const allActions = allActionsIncremental().actions;
@@ -463,8 +476,8 @@ export function frictionRoutes(d) {
         if (have.has(entry.id)) { skipped.push({ id: entry.id, reason: 'an entry with this id already exists (left unchanged)' }); continue; }
         try { compileSignature(entry.signature); } catch (err) { skipped.push({ id: entry.id, reason: `signature does not compile: ${err.message}` }); continue; }
         if (entry.remediation === undefined || entry.remediation === null || entry.remediation === '') { skipped.push({ id: entry.id, reason: 'remediation is required - an entry without a fix is not worth sharing' }); continue; }
-        have.add(entry.id);
         if (!validReviewBy(entry.reviewBy)) { skipped.push({ id: entry.id, reason: 'reviewBy must be a date like 2026-12-31' }); continue; }
+        have.add(entry.id);
         add.push({ id: entry.id, signature: entry.signature, description: entry.description ?? null, remediation: entry.remediation, ...(entry.reviewBy ? { reviewBy: entry.reviewBy } : {}) });
       }
       if (body.confirm !== true) return { written: false, wouldAdd: add, skipped, file: KNOWN_ISSUES_PATH, note: 'dry run - repeat with confirm:true (CLI: --confirm) to append them' };
@@ -493,6 +506,14 @@ export function frictionRoutes(d) {
       const text =(v, fallback) => (typeof v === 'string' && v.trim() ? v.trim() : fallback);
       const remediationText = text(body.remediation, '');
       const structuredRetry = body.retry && typeof body.retry === 'object' ? body.retry : (body.withRetry === true ? candidate.suggestedRetry : null);
+      if (structuredRetry) {
+        if (typeof structuredRetry.type !== 'string' || !structuredRetry.type || structuredRetry.type === 'idb.snapshot') {
+          throw new HttpError(400, 'retry.type must be a valid command type (not idb.snapshot)');
+        }
+        if (structuredRetry.params !== undefined && (typeof structuredRetry.params !== 'object' || structuredRetry.params === null || Array.isArray(structuredRetry.params))) {
+          throw new HttpError(400, 'retry.params must be a plain object');
+        }
+      }
       const entry = {
         id: text(body.newId, candidate.draft.id),
         signature: text(body.signature, candidate.draft.signature),
@@ -500,6 +521,7 @@ export function frictionRoutes(d) {
         remediation: remediationText && structuredRetry ? { text: remediationText, retry: structuredRetry } : remediationText,
         ...(body.reviewBy ? { reviewBy: String(body.reviewBy) } : {}),
       };
+      try { compileSignature(entry.signature); } catch (err) { throw new HttpError(400, `signature does not compile: ${err.message}`); }
       if (!remediationText) {
         const suggested = candidate.suggestedRemediation;
         if (suggested && body.confirm !== true) {

@@ -22,7 +22,7 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { createReadPipeline, LEAN_GUARD_TOKENS } from './read-pipeline.mjs';
-import { READ_CACHEABLE_TYPES } from './command-registry.mjs';
+import { READ_CACHEABLE_TYPES, MUTATING_TYPES } from './command-registry.mjs';
 
 export const TRACE_VERSION = 1;
 // String values under these keys are schema, not data, and are kept as they are (a keyPath
@@ -33,7 +33,7 @@ export const SWEEP_GUARDS = [800, 1500, 2500, 4000, 8000, 16000];
 
 // ---------- anonymising ----------
 
-const b36 = (s) => parseInt(crypto.createHash('sha1').update(s).digest('hex').slice(0, 10), 16).toString(36);
+const b36 = (s) => BigInt(`0x${crypto.createHash('sha256').update(s).digest('hex').slice(0, 16)}`).toString(36);
 
 // Same string in, same string out; distinct strings out (up to the hash's collisions); same length.
 export function standIn(s) {
@@ -59,18 +59,23 @@ export async function exportTrace({ dbPath, sessionId, keep = KEEP_KEYS, maxEven
   try {
     const session = db.prepare('SELECT id, goal, started_at FROM sessions WHERE id = ?').get(Number(sessionId));
     if (!session) throw new Error(`no session ${sessionId} in ${dbPath}`);
+    const cacheableSql = [...READ_CACHEABLE_TYPES].map((t) => `'${t.replace(/'/g, "''")}'`).join(',');
     const rows = db.prepare(`
-      SELECT a.id, a.type, a.ok, a.started_at,
+      SELECT a.id, a.type, a.ok, a.started_at, a.agent_name,
         COALESCE(a.params_json, pb.json) AS params_json,
-        COALESCE(a.result_json, rb.json) AS result_json
-      FROM actions a LEFT JOIN result_blobs rb ON a.result_hash = rb.hash LEFT JOIN params_blobs pb ON a.params_hash = pb.hash
+        CASE WHEN a.ok = 1 AND a.type IN (${cacheableSql}) THEN COALESCE(a.result_json, rb.json) ELSE NULL END AS result_json,
+        COALESCE(LENGTH(a.result_json), rb.byte_length, 0) AS result_bytes
+      FROM actions a
+      LEFT JOIN result_blobs rb ON a.result_hash = rb.hash
+      LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
       WHERE a.session_id = ? ORDER BY a.id ASC LIMIT ?`).all(Number(sessionId), maxEvents);
     const t0 = rows.length ? Date.parse(rows[0].started_at) : 0;
     const events = rows.map((r) => {
       const cacheable = READ_CACHEABLE_TYPES.has(r.type);
       const event = { t: Date.parse(r.started_at) - t0, type: r.type, ok: !!r.ok };
+      if (r.agent_name && r.agent_name !== 'default') event.agent = r.agent_name;
       if (r.params_json) event.params = anonymize(JSON.parse(r.params_json), { keep });
-      const bytes = r.result_json ? r.result_json.length : 0;
+      const bytes = r.result_json ? r.result_json.length : (r.result_bytes || 0);
       if (cacheable && r.ok && r.result_json) event.result = anonymize(JSON.parse(r.result_json), { keep });
       else event.bytes = bytes; // not shaped, so only its size matters
       return event;
@@ -96,25 +101,46 @@ export function readTrace(file) {
 
 // ---------- replay ----------
 
-// strategy: 'default' | 'leanBest' | 'leanWorst'. Only reads the page was actually asked are in a trace
-// (a cache hit logs nothing), so every recorded read is a fresh one.
+const canonicalJson = (v) => {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return JSON.stringify(v ?? {});
+  return JSON.stringify(Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))));
+};
+
+// strategy: 'default' | 'leanBest' | 'leanWorst'. Replays with real recorded timestamps,
+// per-agent scoping, canonical cache keys, and simulated same-session read-cache hits between mutations.
 function runStrategy(trace, strategy, leanGuardTokens) {
-  const pipeline = createReadPipeline({ bump: () => {}, now: () => 0, leanGuardTokens });
+  let currentT = 0;
+  const pipeline = createReadPipeline({ bump: () => {}, now: () => currentT, leanGuardTokens });
   const lean = strategy !== 'default';
   const out = { readBytes: 0, fixedBytes: 0, reads: 0, modes: {}, followUps: 0 };
   const sid = 1;
+  const simulatedCache = new Map(); // cacheKey -> { sig, actionId }
   trace.events.forEach((e, i) => {
+    if (Number.isFinite(e.t)) currentT = e.t;
+    if (MUTATING_TYPES.has(e.type)) simulatedCache.clear();
     const isRead = READ_CACHEABLE_TYPES.has(e.type) && e.ok && e.result && typeof e.result === 'object';
     if (!isRead) { out.fixedBytes += e.bytes ?? 0; return; }
-    const cacheKey = `default::${e.type}::${JSON.stringify(e.params ?? {})}`;
-    const shaped = pipeline.shape({ sessionId: sid, type: e.type, agentName: 'default', params: e.params ?? {}, cacheKey, full: e.result, hit: false, actionId: i + 1, opts: {}, budget: null, lean });
+    const agentName = e.agent || 'default';
+    const cacheKey = `${agentName}::${e.type}::${canonicalJson(e.params ?? {})}`;
+    const resultSig = JSON.stringify(e.result);
+    const prev = simulatedCache.get(cacheKey);
+    const isHit = Boolean(prev && prev.sig === resultSig);
+    const fullResult = isHit ? prev.result : e.result;
+    const shaped = pipeline.shape({
+      sessionId: sid, type: e.type, agentName, params: e.params ?? {}, cacheKey, full: fullResult,
+      hit: isHit,
+      ...(isHit ? { entry: { cachedAt: 'trace', actionId: prev.actionId } } : {}),
+      actionId: isHit ? prev.actionId : i + 1,
+      opts: {}, budget: null, lean,
+    });
+    if (!isHit) simulatedCache.set(cacheKey, { sig: resultSig, actionId: i + 1, result: e.result });
     out.reads += 1;
     out.readBytes += shaped.outBytes;
     out.modes[shaped.mode] = (out.modes[shaped.mode] ?? 0) + 1;
     // leanWorst: a caller handed only the shape, or told only "unchanged"/"here's what changed",
     // trusts none of it and asks again with --no-guard for the raw body it needed.
     if (strategy === 'leanWorst' && (shaped.mode === 'guard' || shaped.mode === 'peek' || shaped.mode === 'pointer' || shaped.mode === 'delta')) {
-      const again = pipeline.shape({ sessionId: sid, type: e.type, agentName: 'default', params: e.params ?? {}, cacheKey, full: e.result, hit: true, entry: { cachedAt: 'trace', actionId: i + 1 }, actionId: i + 1, opts: { noGuard: true }, budget: null, lean });
+      const again = pipeline.shape({ sessionId: sid, type: e.type, agentName, params: e.params ?? {}, cacheKey, full: e.result, hit: true, entry: { cachedAt: 'trace', actionId: i + 1 }, actionId: i + 1, opts: { noGuard: true }, budget: null, lean });
       out.readBytes += again.outBytes;
       out.followUps += 1;
     }
@@ -162,29 +188,75 @@ export function sweepGuard(trace, guards = SWEEP_GUARDS) {
 // distrust-rate signal read-pipeline.mjs and the dashboard already surface (how often a shaped
 // reply got re-asked for in full) is what makes a trace interesting to benchmark against - a
 // session where nothing was ever distrusted proves little a committed trace does not already.
+const autoRankMemo = new Map(); // `${file}|${mtimeMs}|${size}|${guard}` -> candidate
+
 export function rankAutoTraces({ dir, leanGuardTokens } = {}) {
-  const base = dir || process.env.WEBSCOUT_TRACE_DIR || path.join(path.dirname(fileURLToPath(import.meta.url)), 'traces', 'auto');
+  const defaultAutoDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'traces', 'auto');
+  const base = dir || process.env.WEBSCOUT_TRACE_DIR || defaultAutoDir;
   let names = [];
-  try { names = fs.readdirSync(base).filter((f) => f.endsWith('.json.gz') || f.endsWith('.json')); } catch { return { dir: base, candidates: [], broken: [] }; }
+  try { names = fs.readdirSync(base).filter((f) => f !== '.index.json' && (f.endsWith('.json.gz') || f.endsWith('.json'))); } catch { return { dir: base, candidates: [], broken: [] }; }
+  const guardKey = leanGuardTokens ?? LEAN_GUARD_TOKENS;
+  // Only persist a disk index inside the default gitignored traces/auto/ folder, never inside
+  // caller-provided or test WEBSCOUT_TRACE_DIR folders where callers expect only trace files.
+  const persistIndex = !dir && !process.env.WEBSCOUT_TRACE_DIR && path.resolve(base) === path.resolve(defaultAutoDir);
+  const indexPath = persistIndex ? path.join(base, '.index.json') : null;
+  let indexCache = {};
+  if (indexPath) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && parsed.version === TRACE_VERSION && parsed.entries) indexCache = parsed.entries;
+    } catch { /* cold index */ }
+  }
+  const nextIndex = {};
+  let indexDirty = false;
   const candidates = [];
   const broken = [];
   for (const name of names) {
     const file = path.join(base, name);
     try {
+      const st = fs.statSync(file);
+      const memKey = `${file}|${st.mtimeMs}|${st.size}|${guardKey}`;
+      const memHit = autoRankMemo.get(memKey);
+      if (memHit) {
+        candidates.push(memHit);
+        if (indexPath) nextIndex[name] = { mtimeMs: st.mtimeMs, size: st.size, guard: guardKey, candidate: memHit };
+        continue;
+      }
+      const cached = indexCache[name];
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.guard === guardKey && cached.candidate) {
+        autoRankMemo.set(memKey, cached.candidate);
+        candidates.push(cached.candidate);
+        nextIndex[name] = cached;
+        continue;
+      }
       const trace = readTrace(file);
       const r = replayTrace(trace, leanGuardTokens ? { leanGuardTokens } : {});
       const worst = r.strategies.leanWorst;
-      candidates.push({
+      const candidate = {
         file: name,
         events: r.events,
         reads: r.reads,
         distrustRatePct: worst.reads ? Math.round((worst.followUps / worst.reads) * 1000) / 10 : 0,
         totalBytes: worst.totalBytes,
         readRatioLeanWorst: r.readRatio.leanWorst,
-      });
+      };
+      autoRankMemo.set(memKey, candidate);
+      if (autoRankMemo.size > 500) autoRankMemo.delete(autoRankMemo.keys().next().value);
+      candidates.push(candidate);
+      if (indexPath) {
+        nextIndex[name] = { mtimeMs: st.mtimeMs, size: st.size, guard: guardKey, candidate };
+        indexDirty = true;
+      }
     } catch (err) {
       broken.push({ file: name, error: err.message });
     }
+  }
+  if (indexPath && (indexDirty || Object.keys(indexCache).length !== Object.keys(nextIndex).length)) {
+    try {
+      const tmp = `${indexPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify({ version: TRACE_VERSION, entries: nextIndex }), 'utf8');
+      fs.renameSync(tmp, indexPath);
+    } catch { /* read-only dir or best-effort cache */ }
   }
   candidates.sort((a, b) => (b.distrustRatePct - a.distrustRatePct) || (b.totalBytes - a.totalBytes));
   return { dir: base, candidates, broken };

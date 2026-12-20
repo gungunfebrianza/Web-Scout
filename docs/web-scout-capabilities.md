@@ -57,4 +57,5 @@ A `-` in the CLI or Dashboard column carries a reason in `surfaces.mjs` (`cliWhy
 - **session-cleanup** - no dashboard control: deleting rows a session wrote is a deliberate CLI step with a dry run
 - **session-assert** - no dashboard control: assertions are evaluated by the agent driving the page
 - **crv** - no dashboard control: a CRV pass is driven by an agent; its outcome shows in the session views
+- **surfacemap** - no HTTP route: a maintainer tool run on the checkout, not served by the relay
 - **surfacemap** - no dashboard control: it is a separate page (docs/surfacemap.html), generated from the code
