@@ -40,7 +40,23 @@ function sweepQuietly() {
 }
 
 
-export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// sleep() timers still pending when the last browser of this process closes are unref'd: a script that
+// races an evaluate against sleep(30000) (a stall guard) left one live 30 s timer per call, and the
+// process sat for up to 30 s after its result line ("lingered" in a test runner). A sleep started
+// after the close stays ref'd, so a script that sleeps after closing its browser still runs to the end.
+const pendingSleeps = new Set();
+let openBrowsers = 0;
+export const sleep = (ms) => new Promise((r) => {
+  const t = setTimeout(() => { pendingSleeps.delete(t); r(); }, ms);
+  pendingSleeps.add(t);
+});
+const browserOpened = () => { openBrowsers += 1; };
+const browserClosed = () => {
+  openBrowsers = Math.max(0, openBrowsers - 1);
+  if (openBrowsers) return;
+  for (const t of pendingSleeps) t.unref();
+  pendingSleeps.clear();
+};
 
 export function findBrowser() {
   const candidates = [
@@ -167,7 +183,23 @@ async function wireSession(ws) {
     pending.set(i, { resolve, reject, timer });
     try { ws.send(JSON.stringify({ id: i, method, params })); } catch (err) { clearTimeout(timer); pending.delete(i); reject(err); }
   });
-  const evaluate = async (expression) => (await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result?.result?.value;
+  // An expression that throws resolves to undefined. returnByValue used to hand back the thrown
+  // Error serialized as {} - truthy - so a poll like waitFor(`return document.documentElement...`)
+  // that ran in the instant between two documents (documentElement still null) passed at once,
+  // and the test went on before the page had booted.
+  // The same goes for a CDP error answer (`call` rejects on those): an evaluate that lands while the
+  // page navigates gets "Inspected target navigated or closed", and a poll must simply try again.
+  // A closed socket or a timed-out call still throws.
+  const evaluate = async (expression) => {
+    let res;
+    try {
+      res = (await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })).result;
+    } catch (err) {
+      if (/^CDP error /.test(err?.message || '')) return undefined;
+      throw err;
+    }
+    return res?.exceptionDetails ? undefined : res?.result?.value;
+  };
   await call('Runtime.enable');
   await call('Page.enable');
   return { call, evaluate, errors };
@@ -270,6 +302,7 @@ async function attachShared(browserPath) {
     const ws = await openSocket(`ws://127.0.0.1:${st.port}/devtools/page/${targetId}`);
     const session = await wireSession(ws);
     browserLedger({ ev: 'launch', mode: 'shared', profile: path.basename(st.profile) });
+    browserOpened();
     const startedAt = Date.now();
     let closing = null;
     const close = () => {
@@ -279,6 +312,7 @@ async function attachShared(browserPath) {
         try { bws.close(); } catch { /* already closed */ }
         const stats = { mode: 'shared', ms: Date.now() - startedAt, cpuSeconds: null, leaked: 0 };
         browserLedger({ ev: 'close', ...stats, profile: path.basename(st.profile) });
+        browserClosed();
         return stats;
       })();
       return closing;
@@ -299,7 +333,15 @@ async function attachShared(browserPath) {
 // every process it spawns dies with the job, the tree runs at BELOW_NORMAL priority with a hard
 // CPU cap, and it has a maximum lifetime. A machine-wide slot cap (browser-slots.mjs) limits how
 // many run at once. After close, any process still on the profile is killed and fails the run.
-export async function launchBrowser(browserPath = findBrowser()) {
+//
+// { mouse: true } makes the page see a desktop with a mouse - (hover: hover) and (pointer: fine).
+// Headless Chromium takes those from the input devices it finds: on Windows that is the machine's
+// mouse, on Linux it is none, so CSS that hides row actions until hover "with a mouse" never
+// applied there. CDP's setEmulatedMedia cannot override hover/pointer; Blink settings can.
+// (Not applied to a WEBSCOUT_SHARED_BROWSER attach - that browser is already running.)
+export const MOUSE_FLAGS = ['--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4'];
+
+export async function launchBrowser(browserPath = findBrowser(), { mouse = false } = {}) {
   if (!browserPath) throw new Error('no Chromium/Edge binary found (set WEBSCOUT_BROWSER)');
   if (process.env.WEBSCOUT_SHARED_BROWSER === '1' && jobHostPath()) {
     try { return await attachShared(browserPath); } catch (err) { warn(`shared browser unavailable (${err.message}); launching a private one`); }
@@ -320,6 +362,7 @@ export async function launchBrowser(browserPath = findBrowser()) {
     scratch = ownScratchDir(createScratchDir('webscout-browser-profile-'));
     profile = scratch.dir;
     const args = ['--headless=new', '--disable-gpu', `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${profile}`, ...SLIM_FLAGS, '--window-size=1500,1400'];
+    if (mouse) args.push(...MOUSE_FLAGS);
     if (process.platform === 'linux') args.push('--no-sandbox');
     if (jobHostPath()) {
       try { job = await spawnInJob(browserPath, [...args, 'about:blank'], browserLimits()); mode = 'job'; } catch (err) { warn(`job object unavailable (${err.message}); using a plain spawn`); }
@@ -340,6 +383,7 @@ export async function launchBrowser(browserPath = findBrowser()) {
     throw setupErr;
   }
   browserLedger({ ev: 'launch', mode, profile: path.basename(profile) });
+  browserOpened();
   const startedAt = Date.now();
   const gone = () => (job ? job.exited() : childExited);
   let ws;
@@ -371,6 +415,7 @@ export async function launchBrowser(browserPath = findBrowser()) {
         warn(`LEAK - ${leaked} headless browser process(es) were still running after close() on ${path.basename(profile)} (mode ${mode}); killed them now. This is what pinned the CPU on 2026-10-08: fix the harness, do not ignore it.${process.env.WEBSCOUT_LEAK_OK === '1' ? '' : ' Failing this run (WEBSCOUT_LEAK_OK=1 to only warn).'}`);
         failRunOnLeak();
       }
+      browserClosed();
       return stats;
     })();
     return closing;
