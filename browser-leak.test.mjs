@@ -134,9 +134,11 @@ function hardCloseRun(env) {
   return { status: r.status, stats: JSON.parse(r.stdout.trim().split('\n').at(-1) || '{}'), stderr: r.stderr };
 }
 
-test('leak gate: a plain spawn whose browser outlives close() fails the run even after process.exit(0)', { skip: skip || process.platform !== 'win32' }, () => {
+test('leak gate: a plain spawn whose browser outlives close() fails the run even after process.exit(0)', { skip: skip || process.platform !== 'win32' }, (t) => {
   const r = hardCloseRun({ WEBSCOUT_NO_JOB: '1' });
   assert.equal(r.stats.mode, 'plain');
+  // Edge detaches from its launcher, so killing the tree misses it; a browser that does not (the hosted runner's) leaves nothing to catch.
+  if (r.stats.leaked === 0) { t.skip('this browser exits with its launcher - no leak to gate on'); return; }
   assert.ok(r.stats.leaked > 0, 'the trampoline exits at once, so killing its tree misses the real browser');
   assert.match(r.stderr, /LEAK - \d+ headless browser process/);
   assert.equal(r.status, 1);
