@@ -654,6 +654,8 @@ function hasDictSentinelShape(v) {
 }
 
 function buildColumnDictionary(rows) {
+  // The rebuild below goes through Object.entries, which would turn an array row into {"0":..} on the way back.
+  if (rows.some((r) => Array.isArray(r))) return null;
   const valueCounts = new Map(); // field -> Map(JSON value -> count)
   const sentinelFields = new Set(); // never dict-encode a field that naturally holds a {$d: ...} object
   for (const row of rows) {
@@ -713,7 +715,7 @@ function buildColumnDictionary(rows) {
 function expandColumnDictionary(rows, dict) {
   if (!dict) return rows;
   return rows.map((row) => {
-    if (!row || typeof row !== 'object') return row;
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
     const out = {};
     for (const [k, v] of Object.entries(row)) {
       if (Object.prototype.hasOwnProperty.call(dict, k) && Array.isArray(dict[k]) && hasDictSentinelShape(v) && typeof v.$d === 'number' && Object.keys(v).length === 1) {
@@ -1154,11 +1156,20 @@ export function takeDirtyActionState() {
   return { ids, overflowed };
 }
 
+// Changes only when ANOTHER connection commits - how in-memory caches notice a second relay on this file.
+let stmtDataVersion = null;
+export function dataVersion() {
+  stmtDataVersion ??= db.prepare('PRAGMA data_version');
+  return stmtDataVersion.get().data_version;
+}
+
 const stmtSetActionDelivered = db.prepare('UPDATE actions SET delivered_bytes = ? WHERE id = ?');
 // Records that the caller was handed `bytes` for this action instead of its full result.
 export function setActionDelivered(actionId, bytes) {
   if (actionId === undefined || actionId === null || !Number.isFinite(bytes)) return;
+  const before = stmtActionBytes.get(Number(actionId));
   stmtSetActionDelivered.run(Math.max(0, Math.round(bytes)), Number(actionId));
+  if (before) addSessionBytes(before.sessionId, stmtActionBytes.get(Number(actionId)).bytes - before.bytes);
   markDirtyActionId(actionId);
 }
 
@@ -1167,7 +1178,7 @@ export function logAction({ sessionId, type, params, result, ok, error, startedA
   const resultJson = result === undefined ? null : JSON.stringify(result);
   const paramsJson = params === undefined ? null : JSON.stringify(params);
   const fKey = frictionKeyFor(type, params, origin) ?? '';
-  return withImmediateTx(() => {
+  const id = withImmediateTx(() => {
     const resultHash = resultJson !== null ? internResult(resultJson).hash : null;
     const paramsHash = paramsJson !== null ? internParams(paramsJson).hash : null;
     const info = stmtInsertAction.run(
@@ -1186,6 +1197,8 @@ export function logAction({ sessionId, type, params, result, ok, error, startedA
     ftsIndexAction(id, type, error, paramsJson, resultJson);
     return id;
   });
+  if (sessionByteTotals.has(Number(sessionId))) addSessionBytes(sessionId, stmtActionBytes.get(id).bytes);
+  return id;
 }
 
 export function listActions(sessionId, { ascending = false } = {}) {
@@ -1359,15 +1372,29 @@ function toActionCostRow(r) {
 // after the CRV session that paid for it was already over. Same
 // COALESCE(result_json, blob)/chars-per-4 estimate as getActionCostReport,
 // just SUMmed with no GROUP BY - one aggregate row, not one per type.
-const stmtSessionTokensSoFar = db.prepare(`
-  SELECT SUM(COALESCE(a.delivered_bytes, LENGTH(a.result_json), rb.byte_length, 0) + COALESCE(LENGTH(a.params_json), pb.byte_length, 0)) AS totalBytes
-  FROM actions a LEFT JOIN result_blobs rb ON a.result_hash = rb.hash
-    LEFT JOIN params_blobs pb ON a.params_hash = pb.hash
-  WHERE a.session_id = ?
-`);
+const ACTION_BYTES_SQL = `COALESCE(a.delivered_bytes, LENGTH(a.result_json), rb.byte_length, 0) + COALESCE(LENGTH(a.params_json), pb.byte_length, 0)`;
+const ACTION_BYTES_FROM = `actions a LEFT JOIN result_blobs rb ON a.result_hash = rb.hash
+    LEFT JOIN params_blobs pb ON a.params_hash = pb.hash`;
+const stmtSessionTokensSoFar = db.prepare(`SELECT SUM(${ACTION_BYTES_SQL}) AS totalBytes FROM ${ACTION_BYTES_FROM} WHERE a.session_id = ?`);
+const stmtActionBytes = db.prepare(`SELECT a.session_id AS sessionId, ${ACTION_BYTES_SQL} AS bytes FROM ${ACTION_BYTES_FROM} WHERE a.id = ?`);
+// Read on every reply, so it is a running total: summed once per session, then moved by this process's own
+// writes. Another connection's commit (PRAGMA data_version) or a prune drops it.
+const sessionByteTotals = new Map();
+let byteTotalsVersion = null;
 export function getSessionTokensSoFar(sessionId) {
-  const row = stmtSessionTokensSoFar.get(Number(sessionId));
-  return Math.round((row?.totalBytes || 0) / CHARS_PER_TOKEN_ESTIMATE);
+  const version = dataVersion();
+  if (version !== byteTotalsVersion) { sessionByteTotals.clear(); byteTotalsVersion = version; }
+  const id = Number(sessionId);
+  let total = sessionByteTotals.get(id);
+  if (total === undefined) {
+    total = stmtSessionTokensSoFar.get(id)?.totalBytes || 0;
+    sessionByteTotals.set(id, total);
+  }
+  return Math.round(total / CHARS_PER_TOKEN_ESTIMATE);
+}
+function addSessionBytes(sessionId, delta) {
+  const total = sessionByteTotals.get(Number(sessionId));
+  if (total !== undefined) sessionByteTotals.set(Number(sessionId), total + delta);
 }
 
 export function getActionCostReport(sessionId) {
@@ -1693,6 +1720,11 @@ const stmtListAllActionsSlim = db.prepare(`
 `);
 const stmtCountActions = db.prepare('SELECT COUNT(*) AS n FROM actions');
 export function countActions() { return stmtCountActions.get().n; }
+const stmtCountActionsFrom = db.prepare('SELECT COUNT(*) AS n FROM actions WHERE id >= ?');
+export function countActionsFrom(minId) { return stmtCountActionsFrom.get(Number(minId) || 0).n; }
+const stmtNthNewestActionId = db.prepare('SELECT id FROM actions ORDER BY id DESC LIMIT 1 OFFSET ?');
+// The id the newest `n` actions start at (0 = there are no more than n).
+export function newestActionsStartId(n) { return stmtNthNewestActionId.get(n - 1)?.id ?? 0; }
 const stmtListActionsFromId = db.prepare(`
   SELECT a.*, COALESCE(a.params_json, pb.json) AS _params_json, COALESCE(a.result_json, rb.json) AS _result_json
   FROM actions a
@@ -1788,7 +1820,14 @@ let stmtFtsCount = null;
 let stmtSearchActionsFts = null;
 
 try {
-  db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS actions_fts USING fts5(type, error, params_text, result_text, tokenize='trigram')`);
+  const createFts = `CREATE VIRTUAL TABLE IF NOT EXISTS actions_fts USING fts5(type, error, params_text, result_text, tokenize='trigram', content='', contentless_delete=1)`;
+  // An older index stored its own copy of the text. It only ever answers MATCH (rows come from actions), so
+  // it is dropped and rebuilt without one; ensureFtsBackfilled() refills it on the first search.
+  withImmediateTx(() => {
+    const existing = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'actions_fts'").get()?.sql;
+    if (existing && !existing.includes('contentless_delete')) db.exec('DROP TABLE actions_fts');
+    db.exec(createFts);
+  });
   stmtFtsInsert = db.prepare('INSERT OR REPLACE INTO actions_fts (rowid, type, error, params_text, result_text) VALUES (?, ?, ?, ?, ?)');
   stmtFtsDelete = db.prepare('DELETE FROM actions_fts WHERE rowid = ?');
   stmtFtsCount = db.prepare('SELECT COUNT(*) AS n FROM actions_fts');
@@ -2112,13 +2151,30 @@ function hydrateConsoleEntry(r) {
   };
 }
 
-export function insertConsoleEntries(sessionId, agentName, entries) {
+// Each entry gets its own savepoint: a row the schema refuses is dropped alone (text_blobs ref counts
+// included), never the rest of the batch.
+function insertEachEntry(entries, insertOne) {
+  let skipped = 0;
   withImmediateTx(() => {
     for (const e of entries) {
+      db.exec('SAVEPOINT capture_entry');
+      try {
+        insertOne(e);
+      } catch {
+        db.exec('ROLLBACK TO capture_entry');
+        skipped += 1;
+      }
+      db.exec('RELEASE capture_entry');
+    }
+  });
+  return { inserted: entries.length - skipped, skipped };
+}
+
+export function insertConsoleEntries(sessionId, agentName, entries) {
+  return insertEachEntry(entries, (e) => {
       const msgInterned = internText(e.message ?? '');
       const stackHash = e.stack ? internText(e.stack).hash : null;
       stmtInsertConsole.run(sessionId, agentName ?? 'default', e.level, '', msgInterned.hash, null, stackHash, e.at);
-    }
   });
 }
 
@@ -2128,11 +2184,17 @@ export function listConsoleEntries(sessionId, { limit } = {}) {
   return rows.map(hydrateConsoleEntry);
 }
 
+// Created here, not with the other indexes below: the two all-session failure queries name them (INDEXED BY),
+// which the planner otherwise ignores in favour of a full scan.
+db.exec(`
+CREATE INDEX IF NOT EXISTS idx_console_failed ON console_entries(session_id, id) WHERE level IN ('error','uncaught','unhandledrejection');
+CREATE INDEX IF NOT EXISTS idx_net_failed ON net_entries(session_id, id) WHERE (status IS NOT NULL AND status >= 400) OR error IS NOT NULL;
+`);
 const stmtListFailedConsole = db.prepare(`
   SELECT c.id, c.session_id, c.level,
          CASE WHEN c.message = '' AND c.message_hash IS NOT NULL THEN COALESCE(tm.text, c.message) ELSE c.message END AS message,
          c.message_hash, c.occurred_at
-  FROM console_entries c
+  FROM console_entries c INDEXED BY idx_console_failed
   LEFT JOIN text_blobs tm ON c.message = '' AND c.message_hash = tm.hash
   WHERE c.level IN ('error','uncaught','unhandledrejection') ORDER BY c.id ASC
 `);
@@ -2181,12 +2243,10 @@ function hydrateNetEntry(r) {
 }
 
 export function insertNetEntries(sessionId, agentName, entries) {
-  withImmediateTx(() => {
-    for (const e of entries) {
+  return insertEachEntry(entries, (e) => {
       const urlHash = e.url ? internText(e.url).hash : null;
       const bodyPreviewHash = typeof e.bodyPreview === 'string' ? internText(e.bodyPreview).hash : null;
       stmtInsertNet.run(sessionId, agentName ?? 'default', e.via, e.method, null, urlHash, e.status ?? null, e.error ?? null, e.startedAt, e.endedAt, e.endedAt, bodyPreviewHash, e.bodyTruncated ? 1 : 0);
-    }
   });
 }
 
@@ -2198,7 +2258,7 @@ export function listNetEntries(sessionId, { limit } = {}) {
 
 const stmtListFailedNet = db.prepare(`
   SELECT n.id, n.session_id, n.method, COALESCE(n.url, tu.text) AS url, n.url_hash, n.status, n.error, n.started_at, n.ended_at
-  FROM net_entries n
+  FROM net_entries n INDEXED BY idx_net_failed
   LEFT JOIN text_blobs tu ON n.url IS NULL AND n.url_hash = tu.hash
   WHERE (n.status IS NOT NULL AND n.status >= 400) OR n.error IS NOT NULL ORDER BY n.id ASC
 `);
@@ -2296,11 +2356,26 @@ export function getStepBlobDedupSavings() {
 // invisible to every caller (relay routes, cli.mjs, tests) - macro.steps
 // always looks like the full, concrete, replayable step list; only the
 // on-disk storage/step-blob volume is smaller.
-function hydrateMacro(row) {
+function stepBlobsFor(rows) {
+  const hashes = new Set();
+  for (const row of rows) {
+    const parsed = safeJsonParse(row.steps_json, []);
+    if (Array.isArray(parsed)) for (const h of parsed) if (typeof h === 'string') hashes.add(h);
+  }
+  const list = [...hashes];
+  const out = new Map();
+  for (let i = 0; i < list.length; i += 500) {
+    const chunk = list.slice(i, i + 500);
+    for (const b of db.prepare(`SELECT hash, json FROM step_blobs WHERE hash IN (${chunk.map(() => '?').join(',')})`).all(...chunk)) out.set(b.hash, b.json);
+  }
+  return out;
+}
+
+function hydrateMacro(row, blobs = stepBlobsFor(row ? [row] : [])) {
   if (!row) return row;
   const parsed = safeJsonParse(row.steps_json, []);
   const stored = Array.isArray(parsed) && parsed.length && typeof parsed[0] === 'string'
-    ? parsed.map((hash) => safeJsonParse(stmtGetStepBlob.get(hash)?.json, null)).filter(Boolean)
+    ? parsed.map((hash) => safeJsonParse(blobs.get(hash), null)).filter(Boolean)
     : (Array.isArray(parsed) ? parsed : []);
   return { ...row, steps: expandTemplateSteps(stored) };
 }
@@ -2460,7 +2535,9 @@ export function getMacro(id) {
 }
 
 export function listMacros() {
-  return stmtListMacros.all().map(hydrateMacro);
+  const rows = stmtListMacros.all();
+  const blobs = stepBlobsFor(rows);
+  return rows.map((row) => hydrateMacro(row, blobs));
 }
 
 // [{ id, name }] of the macros recorded from one session - "session end" stops suggesting `macro record`
@@ -2583,8 +2660,6 @@ CREATE INDEX IF NOT EXISTS idx_verity_runs_result_hash ON verity_runs(result_has
 CREATE INDEX IF NOT EXISTS idx_qa_log_action ON qa_log(action_id) WHERE action_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_savings_daily_key ON savings_daily(key, day);
 CREATE INDEX IF NOT EXISTS idx_savings_snapshots_kind ON savings_snapshots(kind, day);
-CREATE INDEX IF NOT EXISTS idx_console_failed ON console_entries(session_id, id) WHERE level IN ('error','uncaught','unhandledrejection');
-CREATE INDEX IF NOT EXISTS idx_net_failed ON net_entries(session_id, id) WHERE (status IS NOT NULL AND status >= 400) OR error IS NOT NULL;
 `);
 
 // Lean metadata queries for hot-path checks (never hydrate heavy result_json blobs).
@@ -2593,10 +2668,10 @@ const stmtSessionActionMetaAsc = db.prepare(`
          a.started_at, a.ended_at, a.duration_ms, a.agent_name, a.origin, a.error_class, a.selector_key
   FROM actions a
   LEFT JOIN params_blobs pb ON a.params_json IS NULL AND a.params_hash = pb.hash
-  WHERE a.session_id = ? ORDER BY a.id ASC
+  WHERE a.session_id = ? AND a.id > ? ORDER BY a.id ASC
 `);
-export function listSessionActionMeta(sessionId) {
-  return stmtSessionActionMetaAsc.all(Number(sessionId)).map((r) => ({
+export function listSessionActionMeta(sessionId, { afterId = 0 } = {}) {
+  return stmtSessionActionMetaAsc.all(Number(sessionId), Number(afterId)).map((r) => ({
     ...r,
     params: safeJsonParse(r.params_json, null),
   }));
@@ -2794,6 +2869,7 @@ export function pruneOldNotices({ days, dryRun = true } = {}) {
 }
 
 export function pruneOldReadRows({ days, types, dryRun = true } = {}) {
+  if (!dryRun) sessionByteTotals.clear();
   const n = Number(days);
   if (!Number.isFinite(n) || n < 90) throw new Error('readDays must be a number >= 90');
   const list = (types ?? []).filter((t) => typeof t === 'string');
@@ -2828,8 +2904,82 @@ export function pruneOldReadRows({ days, types, dryRun = true } = {}) {
   });
 }
 
+// Old captures of ended sessions: console/net entries, Q&A rows, diffs and snapshots. Opt-in only (nothing
+// calls this on its own). Golden snapshots stay, and so does any snapshot that a surviving diff or a
+// surviving deduped snapshot still points at.
+export function pruneOldCaptures({ days, dryRun = true } = {}) {
+  const n = Number(days);
+  if (!Number.isFinite(n) || n < 30) throw new Error('captureDays must be a number >= 30');
+  const cutoff = new Date(Date.now() - n * 86400000).toISOString();
+  const ended = "session_id NOT IN (SELECT id FROM sessions WHERE status = 'active')";
+  return withImmediateTx(() => {
+    const snapshots = db.prepare('SELECT id, session_id, taken_at, golden_name, served_from_snapshot_id AS origin FROM state_snapshots').all();
+    const diffs = db.prepare('SELECT id, session_id, computed_at, snapshot_from_id AS a, snapshot_to_id AS b, diff_hash FROM state_diffs').all();
+    const active = new Set(db.prepare("SELECT id FROM sessions WHERE status = 'active'").all().map((r) => r.id));
+    const old = (sessionId, at) => !active.has(sessionId) && at < cutoff;
+    const doomed = new Set(snapshots.filter((s) => !s.golden_name && old(s.session_id, s.taken_at)).map((s) => s.id));
+    // Keeping one snapshot can force keeping another, so repeat until nothing changes.
+    for (let changed = true; changed;) {
+      changed = false;
+      const keep = (id) => { if (doomed.delete(id)) changed = true; };
+      for (const d of diffs) if (!old(d.session_id, d.computed_at)) { keep(d.a); keep(d.b); }
+      for (const s of snapshots) if (s.origin && !doomed.has(s.id)) keep(s.origin);
+    }
+    const doomedDiffs = diffs.filter((d) => old(d.session_id, d.computed_at));
+    const count = (table, column) => db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} < ? AND ${ended}`).get(cutoff).n;
+    const summary = {
+      days: n, cutoff, dryRun,
+      snapshots: doomed.size, diffs: doomedDiffs.length,
+      consoleEntries: count('console_entries', 'occurred_at'), netEntries: count('net_entries', 'occurred_at'), questions: count('qa_log', 'asked_at'),
+    };
+    if (dryRun) return summary;
+    const diffHashes = new Map();
+    for (const d of doomedDiffs) if (d.diff_hash) diffHashes.set(d.diff_hash, (diffHashes.get(d.diff_hash) || 0) + 1);
+    const deleteDiff = db.prepare('DELETE FROM state_diffs WHERE id = ?');
+    for (const d of doomedDiffs) deleteDiff.run(d.id);
+    for (const [hash, refs] of diffHashes) stmtReleaseResultBlob.run(refs, hash);
+
+    const released = new Map();
+    const storesOf = db.prepare('SELECT stores_json FROM state_snapshots WHERE id = ?');
+    const hashesIn = (json) => Object.values(safeJsonParse(json, null) ?? {}).flatMap((entry) => (Array.isArray(entry?.rowHashes) ? entry.rowHashes : []));
+    for (const id of doomed) for (const hash of hashesIn(storesOf.get(id).stores_json)) released.set(hash, (released.get(hash) || 0) + 1);
+    const deleteSnapshot = db.prepare('DELETE FROM state_snapshots WHERE id = ?');
+    for (const id of doomed) deleteSnapshot.run(id);
+    // A row blob goes only when no surviving snapshot names it, whatever its ref_count says.
+    const live = new Set();
+    for (const s of db.prepare("SELECT stores_json FROM state_snapshots WHERE stores_json != ''").iterate()) for (const hash of hashesIn(s.stores_json)) live.add(hash);
+    const releaseRow = db.prepare('UPDATE snapshot_rows SET ref_count = MAX(ref_count - ?, 0) WHERE hash = ?');
+    const deleteRow = db.prepare('DELETE FROM snapshot_rows WHERE hash = ?');
+    for (const [hash, refs] of released) {
+      if (live.has(hash)) releaseRow.run(refs, hash);
+      else deleteRow.run(hash);
+    }
+
+    db.prepare(`DELETE FROM qa_log WHERE asked_at < ? AND ${ended}`).run(cutoff);
+    db.prepare(`DELETE FROM console_entries WHERE occurred_at < ? AND ${ended}`).run(cutoff);
+    db.prepare(`DELETE FROM net_entries WHERE occurred_at < ? AND ${ended}`).run(cutoff);
+    db.exec(`DELETE FROM text_blobs WHERE hash NOT IN (
+      SELECT message_hash FROM console_entries WHERE message_hash IS NOT NULL
+      UNION SELECT stack_hash FROM console_entries WHERE stack_hash IS NOT NULL
+      UNION SELECT url_hash FROM net_entries WHERE url_hash IS NOT NULL
+      UNION SELECT body_preview_hash FROM net_entries WHERE body_preview_hash IS NOT NULL)`);
+    gcUnreferencedBlobs();
+    return summary;
+  });
+}
+
+// Deleted pages are only reused, never returned to disk, until the file is rebuilt. Must run outside a transaction.
+export function vacuumDatabase() {
+  const size = () => db.prepare('PRAGMA page_count').get().page_count * db.prepare('PRAGMA page_size').get().page_size;
+  const bytesBefore = size();
+  db.exec('VACUUM');
+  db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  return { bytesBefore, bytesAfter: size() };
+}
+
 const stmtSelectPruneResults = db.prepare("SELECT id, result_hash, LENGTH(result_json) AS own FROM actions WHERE started_at < ? AND session_id NOT IN (SELECT id FROM sessions WHERE status = 'active') AND (result_json IS NOT NULL OR result_hash IS NOT NULL)");
 export function pruneOldResults({ days, dryRun = true } = {}) {
+  if (!dryRun) sessionByteTotals.clear();
   const n = Number(days);
   if (!Number.isFinite(n) || n < 7) throw new Error('days must be a number >= 7 (shorter would delete results from sessions still being worked on)');
   const cutoff = new Date(Date.now() - n * 86400000).toISOString();

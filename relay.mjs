@@ -796,6 +796,23 @@ async function buildBriefing(agentName) {
   }
 }
 
+// The per-command checks need this session's action list on every dispatch; re-reading and re-parsing all of
+// it made a long session quadratic. Rows are append-only, so only the new ones are fetched. A handful of
+// sessions are kept; a prune here or a commit by another process (PRAGMA data_version) starts over.
+const SESSION_META_MAX = 4;
+const sessionMetaCache = new Map(); // sessionId -> { version, rows }
+function sessionActionMeta(sessionId) {
+  const version = dbApi.dataVersion();
+  let entry = sessionMetaCache.get(sessionId);
+  if (!entry || entry.version !== version) entry = { version, rows: [] };
+  const afterId = entry.rows.length ? entry.rows[entry.rows.length - 1].id : 0;
+  for (const row of dbApi.listSessionActionMeta(sessionId, { afterId })) entry.rows.push({ ...row, params: slimParams(row.params), params_json: null });
+  sessionMetaCache.delete(sessionId);
+  sessionMetaCache.set(sessionId, entry);
+  if (sessionMetaCache.size > SESSION_META_MAX) sessionMetaCache.delete(sessionMetaCache.keys().next().value);
+  return entry.rows;
+}
+
 // ---------- Action logging wrapper (requirement 1: every action recorded) ----------
 
 async function withLoggedAction(sessionId, type, params, fn, agentName = DEFAULT_AGENT) {
@@ -810,19 +827,38 @@ async function withLoggedAction(sessionId, type, params, fn, agentName = DEFAULT
   // page command that ran just after an in-app navigation is logged against the route it ran on.
   const originNow = () => frictionOriginFor(agentName, type);
   ensureFrictionSession(sessionId); // before the first note() below, so a restarted relay's counters are rebuilt, not seeded from one row
+  // A log write that fails (SQLITE_BUSY, disk full) must not turn a command that ran into a failed one: the
+  // caller would repeat a mutation that already happened.
+  const record = (row, note) => {
+    let actionId = null;
+    try { actionId = dbApi.logAction(row); } catch (err) { console.error(`[web-scout relay] could not record ${type}: ${err.message}`); }
+    frictionTracker.note(sessionId, note);
+    return actionId;
+  };
   try {
-    const result = await fn();
+    let result;
+    try {
+      result = await fn();
+    } catch (err) {
+      const origin = originNow();
+      const endedAt = new Date().toISOString();
+      record(
+        { sessionId, type, params, result: null, ok: false, error: err.message, startedAt, endedAt, agentName, origin, errorClass: friction.classifyError(err.message) },
+        { type, params, origin, ok: false, error: err.message, durationMs: Date.parse(endedAt) - Date.parse(startedAt), at: startedAt },
+      );
+      throw err;
+    }
     const origin = originNow();
     const endedAt = new Date().toISOString();
-    const actionId = dbApi.logAction({ sessionId, type, params, result, ok: true, error: null, startedAt, endedAt, agentName, origin });
-    frictionTracker.note(sessionId, { type, params, origin, ok: true, durationMs: Date.parse(endedAt) - Date.parse(startedAt), at: startedAt });
+    const actionId = record(
+      { sessionId, type, params, result, ok: true, error: null, startedAt, endedAt, agentName, origin },
+      { type, params, origin, ok: true, durationMs: Date.parse(endedAt) - Date.parse(startedAt), at: startedAt },
+    );
     return { result, actionId };
-  } catch (err) {
-    const origin = originNow();
-    const endedAt = new Date().toISOString();
-    dbApi.logAction({ sessionId, type, params, result: null, ok: false, error: err.message, startedAt, endedAt, agentName, origin, errorClass: friction.classifyError(err.message) });
-    frictionTracker.note(sessionId, { type, params, origin, ok: false, error: err.message, durationMs: Date.parse(endedAt) - Date.parse(startedAt), at: startedAt });
-    throw err;
+  } finally {
+    // A mutation that failed may still have written (an eval that threw after a put, a lost connection), so
+    // cached reads are invalid whatever the outcome.
+    if (MUTATING_TYPES.has(type)) bumpMutationCounter(sessionId);
   }
 }
 
@@ -952,7 +988,6 @@ async function dispatchWithRecovery(session, type, params, agentName, dispatchTi
   try {
     return { outcome: await dispatchTracked(session, type, params, agentName, dispatchTimeoutMs, !!autoRemediate), ranParams: params };
   } catch (err) {
-    if (MUTATING_TYPES.has(type) && err instanceof HttpError && err.status === 504) bumpMutationCounter(session.id);
     const shouldTry = tryRecovery === true || (tryRecovery !== false && session.auto_recover);
     const retry = shouldTry ? recoveryRetryFor(session.id, type, params, agentName, err) : null;
     if (!retry) throw err;
@@ -968,7 +1003,7 @@ async function dispatchWithRecovery(session, type, params, agentName, dispatchTi
 
 function maybeMidSessionNudge(sessionId, res, meta) {
   try {
-    const rows = meta ?? dbApi.listSessionActionMeta(sessionId);
+    const rows = meta ?? sessionActionMeta(sessionId);
     const replayableCount = rows.filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type)).length;
     if (replayableCount < 5) return;
     const lastNudgedAt = sessionNudgeState.get(sessionId) ?? 0;
@@ -1037,7 +1072,7 @@ function ensureFrictionSession(sessionId) {
   frictionHydrated.add(sessionId);
   if (frictionTracker.has(sessionId)) return;
   try {
-    const rows = dbApi.listSessionActionMeta(sessionId);
+    const rows = sessionActionMeta(sessionId);
     if (rows.length) frictionTracker.restore(sessionId, rows, dbApi.listFrictionSessionState(sessionId));
   } catch { /* best-effort - an unreadable log just means a cold start, the old behaviour */ }
 }
@@ -1243,7 +1278,7 @@ function typeFactsFor(sessionId, type) {
   const counts = (a) => !(cutoff && a.started_at && a.started_at <= cutoff);
   const history = dbApi.listTypeHistory(type, sessionId);
   const prior = friction.tallyTypeFailures(history, { counts }).get(type) ?? { type, total: 0, failed: 0, wastedMs: 0 };
-  const own = friction.tallyTypeFailures(dbApi.listSessionActionMeta(sessionId).filter((a) => a.type === type), { counts }).get(type) ?? { type, total: 0, failed: 0, wastedMs: 0 };
+  const own = friction.tallyTypeFailures(sessionActionMeta(sessionId).filter((a) => a.type === type), { counts }).get(type) ?? { type, total: 0, failed: 0, wastedMs: 0 };
   const total = prior.total + own.total;
   const failed = prior.failed + own.failed;
   return { type, prior, session: own, total, failed, failureRate: total ? failed / total : 0, everFailedBefore: history.some((a) => !a.ok) }; // declared-fixed failures still happened
@@ -1378,7 +1413,7 @@ function queueFrictionBroadcast(session, fromAgent, type, params, known) {
     let failCount = null;
     let crossed = false;
     if (selector) {
-      failCount = dbApi.listSessionActionMeta(session.id).filter((a) => !a.ok && a.type === type && a.params?.selector === selector).length;
+      failCount = sessionActionMeta(session.id).filter((a) => !a.ok && a.type === type && a.params?.selector === selector).length;
       crossed = failCount === friction.RISKY_SELECTOR_FAIL_THRESHOLD;
     }
     if (!known && !crossed) return;
@@ -1441,7 +1476,7 @@ function maybeMacroMatchNudge(sessionId, res, meta) {
     const candidates = macroCandidates();
     if (!candidates?.length) return;
     const nudged = sessionMacroMatchNudged.get(sessionId) ?? new Set();
-    const rows = meta ?? dbApi.listSessionActionMeta(sessionId);
+    const rows = meta ?? sessionActionMeta(sessionId);
     const recent = rows.filter((a) => a.ok && DEFAULT_MACRO_TYPES.has(a.type));
     for (const macro of candidates) {
       if (nudged.has(macro.id) || recent.length < macro.steps.length) continue;
@@ -1450,7 +1485,8 @@ function maybeMacroMatchNudge(sessionId, res, meta) {
       if (tail.some((a) => a.params?.macroId !== undefined)) continue; // that tail IS a macro replay
       nudged.add(macro.id);
       sessionMacroMatchNudged.set(sessionId, nudged);
-      const sameParams = macro.steps.every((step, i) => MACRO_PARAM_KEYS.every((k) => step.params?.[k] === undefined || step.params[k] === tail[i].params?.[k]));
+      // The logged side is slimmed (long strings trimmed), so the macro's side is compared the same way.
+      const sameParams = macro.steps.every((step, i) => { const sp = slimParams(step.params); return MACRO_PARAM_KEYS.every((k) => sp?.[k] === undefined || sp[k] === tail[i].params?.[k]); });
       const noticeText = `last ${macro.steps.length} action(s) match macro "${macro.name}" (#${macro.id}; ${sameParams ? 'same selectors/stores' : 'types match, params differ'}; ${describeMacroReliability(macro)}) - "macro run ${macro.id}" instead of continuing by hand.`.replace(/[^\x20-\x7e]/g, '?');
       res.setHeader('x-webscout-macro-match', noticeText);
       notify(res, sessionId, { kind: 'macro-match', level: 'info', message: noticeText, key: `macro:${macro.id}`, next: [notices.macroRunCommand(macro.id)] });
@@ -1472,6 +1508,7 @@ function requireActiveSession() {
 // the explicit "session end" route and by "session start --if-stale-min"'s auto-end, so a session
 // ended either way is released the same way.
 function dropSessionMemory(sessionId) {
+  sessionMetaCache.delete(sessionId);
   readResultCache.delete(sessionId);
   sessionMutationCounters.delete(sessionId);
   sessionNudgeState.delete(sessionId);
@@ -2033,7 +2070,7 @@ async function gatherReportBundle(sessionId) {
 // session, so friction is visible the moment someone opens the dashboard,
 // not only after it gets hit again and complained about. See
 // docs/web-scout-roadmap.md's V7 entry.
-// Every action ever recorded, without re-reading and re-parsing the whole table on each analytics call. Rows are
+// The newest actions (ANALYTICS_MAX_ACTIONS of them), without re-reading and re-parsing the whole table on each analytics call. Rows are
 // append-only, so the cache is exact with two cheap reads: the rows logged since the last call (id above the newest
 // cached one) and the rows the db reports as updated since (its change feed, takeDirtyActionIds - delivered bytes,
 // intents). Nothing is guessed about "recent" rows. pruneOldResults / pruneOldReadRows drop the cache.
@@ -2068,35 +2105,51 @@ const slimAction = (a) => ({
   result: a.type === 'idb.diff' && a.result ? { summary: a.result.summary } : null,
   result_json: null,
 });
+// The cache is a window, not the whole history: without a bound it grew with every command ever run.
+const ANALYTICS_MAX_ACTIONS = Math.max(100, Number(process.env.WEBSCOUT_ANALYTICS_MAX_ACTIONS) || 50000);
+const ANALYTICS_TRIM_SLACK = Math.ceil(ANALYTICS_MAX_ACTIONS / 10); // trim in chunks, not on every append
+let actionsMemoStart = 0; // first action id the window covers
+let actionsMemoVersion = null; // PRAGMA data_version it was read at
+
+function indexActionsMemo() { actionsMemoIndex = new Map(actionsMemo.map((row, idx) => [row.id, idx])); }
+
+function reloadActionsMemo() {
+  actionsMemoVersion = dbApi.dataVersion();
+  actionsMemoStart = dbApi.newestActionsStartId(ANALYTICS_MAX_ACTIONS);
+  actionsMemo = dbApi.listAllActionsFrom(actionsMemoStart, { slim: true }).actions.map(slimAction);
+  indexActionsMemo();
+  dbApi.takeDirtyActionState(); // everything was just read fresh
+}
+
 function allActionsIncremental() {
-  if (!actionsMemo) {
-    actionsMemo = dbApi.listAllActions({ slim: true }).actions.map(slimAction);
-    actionsMemoIndex = new Map(actionsMemo.map((row, idx) => [row.id, idx]));
-    dbApi.takeDirtyActionState(); // everything was just read fresh
+  // Another relay writing this file can change old rows without telling this process's change feed.
+  if (!actionsMemo || dbApi.dataVersion() !== actionsMemoVersion) {
+    reloadActionsMemo();
   } else {
     const { ids: dirtyIds, overflowed } = dbApi.takeDirtyActionState();
     if (overflowed) {
-      actionsMemo = dbApi.listAllActions({ slim: true }).actions.map(slimAction);
-      actionsMemoIndex = new Map(actionsMemo.map((row, idx) => [row.id, idx]));
-      return { actions: actionsMemo, skipped: Math.max(0, dbApi.countActions() - actionsMemo.length) };
-    }
-    const lastId = actionsMemo.length ? actionsMemo[actionsMemo.length - 1].id : 0;
-    const dirty = dirtyIds.filter((id) => id <= lastId);
-    if (dirty.length) {
-      for (const row of dbApi.listAllActionsByIds(dirty, { slim: true }).actions) {
-        const idx = actionsMemoIndex.get(row.id);
-        if (idx !== undefined) actionsMemo[idx] = slimAction(row);
+      reloadActionsMemo();
+    } else {
+      const lastId = actionsMemo.length ? actionsMemo[actionsMemo.length - 1].id : actionsMemoStart - 1;
+      const dirty = dirtyIds.filter((id) => id <= lastId);
+      if (dirty.length) {
+        for (const row of dbApi.listAllActionsByIds(dirty, { slim: true }).actions) {
+          const idx = actionsMemoIndex.get(row.id);
+          if (idx !== undefined) actionsMemo[idx] = slimAction(row);
+        }
       }
-    }
-    const added = dbApi.listAllActionsFrom(lastId + 1, { slim: true }).actions.map(slimAction);
-    if (added.length) {
-      for (const row of added) {
+      for (const row of dbApi.listAllActionsFrom(lastId + 1, { slim: true }).actions.map(slimAction)) {
         actionsMemoIndex.set(row.id, actionsMemo.length);
         actionsMemo.push(row);
       }
+      if (actionsMemo.length > ANALYTICS_MAX_ACTIONS + ANALYTICS_TRIM_SLACK) {
+        actionsMemo.splice(0, actionsMemo.length - ANALYTICS_MAX_ACTIONS);
+        actionsMemoStart = actionsMemo[0].id;
+        indexActionsMemo();
+      }
     }
   }
-  return { actions: actionsMemo, skipped: Math.max(0, dbApi.countActions() - actionsMemo.length) };
+  return { actions: actionsMemo, skipped: Math.max(0, dbApi.countActionsFrom(actionsMemoStart) - actionsMemo.length) };
 }
 
 function computeAnalytics() {
@@ -2624,7 +2677,7 @@ function getAnalytics() {
 // it fail (or, for a selector, fail more than once) - as "emergent", the moment it happens
 // instead of only after it quietly repeats enough to rank on its own.
 function emergentFrictionForSession(sessionId) {
-  const sessionAll = dbApi.listSessionActionMeta(sessionId);
+  const sessionAll = sessionActionMeta(sessionId);
   const sessionFails = sessionAll.filter((a) => !a.ok);
   const sessionFailedNet = dbApi.listFailedNetEntriesForSession(sessionId);
   const sessionFailedConsole = dbApi.listFailedConsoleEntriesForSession(sessionId);
@@ -2758,7 +2811,7 @@ function frictionTargetFromBody(body, { allowScopes = true } = {}) {
 
 function resolveSuggestionsForSession(sessionId) {
   try {
-    const keys = new Set(dbApi.listSessionActionMeta(sessionId).map((a) => a.selector_key).filter(Boolean));
+    const keys = new Set(sessionActionMeta(sessionId).map((a) => a.selector_key).filter(Boolean));
     const out = [];
     for (const key of keys) {
       const rows = dbApi.listFrictionKeyHistory(key, { excludeSessionId: -1, recoverySessions: 0 });
@@ -3244,7 +3297,7 @@ const routes = [
         broadcastUpdate('action', session.id);
         broadcastUpdate('snapshot', session.id);
         broadcastUpdate('diff', session.id);
-        const sessionMeta = dbApi.listSessionActionMeta(session.id);
+        const sessionMeta = sessionActionMeta(session.id);
         maybeMidSessionNudge(session.id, res, sessionMeta);
         maybeMacroMatchNudge(session.id, res, sessionMeta);
 
@@ -3267,7 +3320,7 @@ const routes = [
         const { result, actionId } = outcome;
         noteScopedRead(session.id, result, { agentName, type, params: ranParams });
         broadcastUpdate('action', session.id);
-        const sessionMeta = dbApi.listSessionActionMeta(session.id);
+        const sessionMeta = sessionActionMeta(session.id);
         maybeMidSessionNudge(session.id, res, sessionMeta);
         maybeMacroMatchNudge(session.id, res, sessionMeta);
         resultOut = result;
@@ -3454,7 +3507,7 @@ const routes = [
       const { result: actionResult, actionId } = outcome;
       broadcastUpdate('action', session.id);
       if (MUTATING_TYPES.has(type)) bumpMutationCounter(session.id);
-      const sessionMeta = dbApi.listSessionActionMeta(session.id);
+      const sessionMeta = sessionActionMeta(session.id);
       maybeMidSessionNudge(session.id, res, sessionMeta);
       maybeMacroMatchNudge(session.id, res, sessionMeta);
       const report = await verifyAgainstBaseline(session, agentName, { baseline, stores, expect: body.expect, allowExtra: body.allowExtra, samples: body.samples, verbose: body.verbose });
@@ -3668,7 +3721,7 @@ const routes = [
   ...frictionRoutes({
     allActionsIncremental, allFrictionTargets, broadcastUpdate, COMMAND_TYPES, PRUNABLE_READ_TYPES, commitsBetween, compileSignature, computeAnalytics, dbApi, declareFrictionResolved, DEFAULT_AGENT, ensureFrictionSession, frictionFactsFor, frictionTargetFromBody, frictionTracker, getAnalytics, HOST, HttpError, KNOWN_ISSUES_PATH, loadKnownIssues, PORT, preflightHostReport: hostHealth.preflightHostReport, readJsonBody, readKnownIssuesRaw, readSharedKnownIssues, resolveFrictionCluster,
     dropAnalyticsCache: () => { analyticsCache = null; targetsMemo = null; },
-    dropActionsMemo: () => { actionsMemo = null; actionsMemoIndex = null; },
+    dropActionsMemo: () => { actionsMemo = null; actionsMemoIndex = null; sessionMetaCache.clear(); },
   }),
 
   // ---- Host health (dashboard panels): scratch dirs/MB, owners, orphan browsers, free disk, trend, per-session
@@ -3727,6 +3780,22 @@ function isAllowedRelayOrigin(originHeader) {
   try {
     const u = new URL(originHeader);
     return (u.protocol === 'http:' || u.protocol === 'https:') && LOOPBACK_HOSTS.has(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+// Who may attach as the page agent. A browser always sends Origin on a WebSocket and a page cannot forge it,
+// so without this any site open in the browser could take the agent's place. No Origin = a local program.
+// Anything non-loopback (an app on a LAN name, "null" for file:// pages) has to be listed.
+const EXTRA_AGENT_ORIGINS = new Set((process.env.WEBSCOUT_ALLOWED_ORIGINS || '').split(',').map((o) => o.trim().replace(/\/$/, '').toLowerCase()).filter(Boolean));
+function isAllowedAgentOrigin(originHeader) {
+  if (!originHeader || EXTRA_AGENT_ORIGINS.has(originHeader.toLowerCase())) return true;
+  if (isAllowedRelayOrigin(originHeader)) return true;
+  try {
+    const u = new URL(originHeader);
+    const host = u.hostname.toLowerCase();
+    return (u.protocol === 'http:' || u.protocol === 'https:') && (host.endsWith('.localhost') || /^127(\.\d{1,3}){3}$/.test(host));
   } catch {
     return false;
   }
@@ -3848,6 +3917,11 @@ server.on('upgrade', (req, socket) => {
     socket.destroy();
     return;
   }
+  if (!isAllowedRelayHost(req.headers.host) || !isAllowedAgentOrigin(req.headers.origin)) {
+    log(`refused an agent connection from origin '${String(req.headers.origin).slice(0, 200)}' (to allow it: WEBSCOUT_ALLOWED_ORIGINS)`);
+    socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    return;
+  }
   const key = req.headers['sec-websocket-key'];
   if (!key) {
     socket.destroy();
@@ -3857,7 +3931,8 @@ server.on('upgrade', (req, socket) => {
   agentNameRef = agentName;
   const loadId = searchParams.get('loadId') || null;
   const build = searchParams.get('build') || null;
-  const origin = searchParams.get('origin') || null;
+  // The header is the browser's own statement; the query parameter is only for clients that send none.
+  const origin = (req.headers.origin && req.headers.origin !== 'null' ? req.headers.origin : searchParams.get('origin')) || null;
   const pagePath = (searchParams.get('path') || '').slice(0, 300) || null;
   const accept = crypto.createHash('sha1').update(key + WS_MAGIC).digest('base64');
   socket.setKeepAlive?.(true, 30000);

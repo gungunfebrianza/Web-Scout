@@ -109,13 +109,13 @@ const TOOLS = [
       + 'Actions:\n'
       + '  status {} - relay health, agents, active session, DB_VERSION drift\n'
       + '  describe {tool?, action?} - the full help for one action (or a whole tool): usage text and the flag-to-param mapping\n'
-      + '  agents {} - connected multi-tab agent names\n'
+      + '  agents {} - connected agent names\n'
       + '  analytics {} - Friction Analytics: recurring failure patterns across ALL sessions\n'
-      + '  friction {sub, type?, selector?, store?, note?, id?, remediation?, description?, confirm?, withRetry?, days?, noticeDays?, readDays?, filter?, sort?, limit?, session?, since?, entries?, notice?, step?, sessions?, reviewBy?, for?, failOn?, state?} - sub: explain, resolve|unresolve (mark fixed; type may also be macro|verity|type|cluster), list, session, targets (filter, sort cost|fails|wasted|tokens|recent|oldest), notices (since), next (steps a notice offered; step runs one, confirm writes), trend, regressions, issues (entries, confirm), config, prune (days, noticeDays, readDays, confirm), promote (id, reviewBy, withRetry, confirm), snooze|unsnooze|snoozes (for 30m|12h|2d|1w), check (failOn), export|import (state, confirm), review|renew|retire (id, reviewBy, confirm). Page commands: selector = origin\n'
-      + '  search {q} - full-text search across every session\'s actions\n'
+      + '  friction {sub, type?, selector?, store?, note?, id?, remediation?, description?, confirm?, withRetry?, days?, noticeDays?, readDays?, captureDays?, vacuum?, filter?, sort?, limit?, session?, since?, entries?, notice?, step?, sessions?, reviewBy?, for?, failOn?, state?} - sub: explain, resolve|unresolve (mark fixed; type may also be macro|verity|type|cluster), list, session, targets (filter, sort cost|fails|wasted|tokens|recent|oldest), notices (since), next (steps a notice offered; step runs one, confirm writes), trend, regressions, issues (entries, confirm), config, prune (confirm), promote (id, reviewBy, withRetry, confirm), snooze|unsnooze|snoozes (for 30m|12h|2d|1w), check (failOn), export|import (state, confirm), review|renew|retire (id, reviewBy, confirm). Page commands: selector = origin\n'
+      + '  search {q} - full-text search of all sessions\' actions\n'
       + '  db_version_check {agent?, dbJsPath?} - js/db.js\'s DB_VERSION vs the tab\'s LIVE IndexedDB version; on drift also probes whether opening at the source version is blocked\n'
       + '  dashboard_url {} - the realtime dashboard URL (does not open a browser)\n'
-      + '  ping {agent?} - fast liveness probe (no DOM/IDB work) -> {alive, ...}\n'
+      + '  ping {agent?} - liveness probe, no DOM/IDB -> {alive, ...}\n'
       + '  token_report {sessionId?} - est. tokens per command type (+ byTarget/byIntent/loops/redundantCalls/byMacro with sessionId); without it the ALL-TIME report\n'
       + '  debug_state {agent?} - the in-page runtime\'s live state (WebSocket, queues, reconnect backoff)',
     actions: {
@@ -160,7 +160,7 @@ const TOOLS = [
         if (sub === 'review') return request('GET', '/known-issues/review');
         if (sub === 'renew') return request('POST', '/known-issues/renew', { id: requireField(p, 'id'), reviewBy: p.reviewBy, confirm: p.confirm === true });
         if (sub === 'retire') return request('POST', '/known-issues/retire', { id: requireField(p, 'id'), confirm: p.confirm === true });
-        if (sub === 'prune') return request('POST', '/friction/prune', { days: p.days, noticeDays: p.noticeDays, readDays: p.readDays, confirm: p.confirm === true });
+        if (sub === 'prune') return request('POST', '/friction/prune', { days: p.days, noticeDays: p.noticeDays, readDays: p.readDays, captureDays: p.captureDays, vacuum: p.vacuum === true, confirm: p.confirm === true });
         if (sub === 'promote') {
           return request('POST', '/known-issues/promote', { id: requireField(p, 'id'), remediation: p.remediation, description: p.description, signature: p.signature, reviewBy: p.reviewBy, withRetry: p.withRetry === true || undefined, confirm: p.confirm === true });
         }

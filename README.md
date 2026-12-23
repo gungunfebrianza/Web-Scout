@@ -781,6 +781,8 @@ startup unless noted:
 | Var | Default | Effect |
 | --- | --- | --- |
 | `WEBSCOUT_PORT` | `8973` | Relay's HTTP/WebSocket port. |
+| `WEBSCOUT_ALLOWED_ORIGINS` | (none) | Comma-separated page origins, besides loopback ones, allowed to attach as the page agent (e.g. `http://myapp.test:3000`, or `null` for `file://` pages). |
+| `WEBSCOUT_ANALYTICS_MAX_ACTIONS` | `50000` | How many of the newest actions analytics looks at (and keeps in memory). |
 | `WEBSCOUT_HOST` | `127.0.0.1` | Used by the CLI to reach the relay; the relay itself always binds `127.0.0.1` only (never network-reachable). |
 | `WEBSCOUT_NO_AUTOOPEN` | unset | Set to `1` to stop `session start` from auto-opening the dashboard in a browser tab. |
 | `WEBSCOUT_AI_BACKEND_URL` | none | Where the optional `ask` command sends its prompt - see "Ask AI" in the architecture doc. Live-editable from the dashboard's Settings dialog with no restart. |
@@ -1000,7 +1002,7 @@ Every command, its flags and the MCP action that mirrors it. `usage.txt` (or `he
 | `friction import` | `--confirm` | `webscout_meta.friction` |
 | `friction watch` | `--for <v>` `--count <v>` `--session <v>` | - |
 | `friction regressions` | `--fail` | `webscout_meta.friction` |
-| `friction prune` | `--confirm` `--days <v>` `--notice-days <v>` `--read-days <v>` | `webscout_meta.friction` |
+| `friction prune` | `--confirm` `--vacuum` `--days <v>` `--notice-days <v>` `--read-days <v>` `--capture-days <v>` | `webscout_meta.friction` |
 | `known-issues review` | - | `webscout_meta.friction` |
 | `known-issues renew` | `--confirm` `--review-by <v>` | `webscout_meta.friction` |
 | `known-issues retire` | `--confirm` | `webscout_meta.friction` |

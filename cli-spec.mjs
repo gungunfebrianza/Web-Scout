@@ -53,7 +53,7 @@ export const CLI_SPEC = [
   { cmd: 'friction import', pos: [1, 1], bool: ['--confirm'], mcp: 'webscout_meta.friction', params: { '--confirm': 'confirm' } },
   { cmd: 'friction watch', pos: [0, 0], val: ['--for', '--count', '--session'], mcp: null, mcpExempt: 'an open-ended stream has no request/response shape - an MCP caller polls "friction notices" with the since cursor instead' },
   { cmd: 'friction regressions', read: '/friction/regressions', pos: [0, 0], bool: ['--fail'], mcp: 'webscout_meta.friction', cliOnly: { '--fail': 'sets the exit status for CI - an MCP caller reads the count in the reply' } },
-  { cmd: 'friction prune', pos: [0, 0], bool: ['--confirm'], val: ['--days', '--notice-days', '--read-days'], mcp: 'webscout_meta.friction', params: { '--days': 'days', '--notice-days': 'noticeDays', '--read-days': 'readDays', '--confirm': 'confirm' } },
+  { cmd: 'friction prune', pos: [0, 0], bool: ['--confirm', '--vacuum'], val: ['--days', '--notice-days', '--read-days', '--capture-days'], mcp: 'webscout_meta.friction', params: { '--days': 'days', '--notice-days': 'noticeDays', '--read-days': 'readDays', '--capture-days': 'captureDays', '--vacuum': 'vacuum', '--confirm': 'confirm' } },
   { cmd: 'known-issues review', read: '/known-issues/review', pos: [0, 0], mcp: 'webscout_meta.friction' },
   { cmd: 'known-issues renew', pos: [1, 1], bool: ['--confirm'], val: ['--review-by'], mcp: 'webscout_meta.friction', params: { '--confirm': 'confirm', '--review-by': 'reviewBy' } },
   { cmd: 'known-issues retire', pos: [1, 1], bool: ['--confirm'], mcp: 'webscout_meta.friction', params: { '--confirm': 'confirm' } },

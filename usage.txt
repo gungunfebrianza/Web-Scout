@@ -999,11 +999,13 @@ Usage: node tools/web-scout/cli.mjs <command> [args...]
                                    team shares a baseline. Import adds what is missing and leaves what is there; a
                                    dry run unless --confirm. Trends and rankings are derived and not exported.
   friction config                         the thresholds in effect (all WEBSCOUT_* env knobs)
-  friction prune [--days N] [--notice-days N] [--read-days N] [--confirm]
+  friction prune [--days N] [--notice-days N] [--read-days N] [--capture-days N] [--vacuum] [--confirm]
                                    retention, dry run unless --confirm: sweeps orphaned warning state; --days (>= 7)
                                    drops the stored result BODIES of older actions, --notice-days (>= 7) old notices,
                                    --read-days (>= 90) old successful reads aimed at no friction target that no
                                    snapshot or diff points at. Failures, history, rankings and declarations are kept.
+                                   --capture-days (>= 30) deletes ended sessions' console/network entries, Q&A,
+                                   diffs and non-golden snapshots; --vacuum returns the freed space to disk.
   known-issues export [--out <file>]
                                    the registry as written (to a file, or on stdout) - to share with another checkout
   known-issues import <file> [--confirm]

@@ -445,8 +445,10 @@ export function sessionsRoutes(d) {
       if (body.sinceSnapshotId) {
         const baseline = dbApi.getSnapshot(Number(body.sinceSnapshotId));
         const stores = Object.keys(baseline.stores || {});
-        const { result: freshResult, actionId: snapshotActionId } = await withLoggedAction(sessionId, 'idb.snapshot', { stores, via: 'cleanup', sinceSnapshotId: baseline.id }, () => dispatchCommand('idb.snapshot', { stores }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
-        const freshSnap = dbApi.saveSnapshot({ sessionId, actionId: snapshotActionId, stores: freshResult.stores, agentName });
+        // Same filter as the baseline: without it every pre-existing row outside it reads as "added" and is deleted.
+        const where = baseline.where && typeof baseline.where === 'object' ? baseline.where : undefined;
+        const { result: freshResult, actionId: snapshotActionId } = await withLoggedAction(sessionId, 'idb.snapshot', { stores, where, via: 'cleanup', sinceSnapshotId: baseline.id }, () => dispatchCommand('idb.snapshot', { stores, where }, SNAPSHOT_TIMEOUT_MS, agentName), agentName);
+        const freshSnap = dbApi.saveSnapshot({ sessionId, actionId: snapshotActionId, stores: freshResult.stores, agentName, where });
         dbApi.setActionDelivered(snapshotActionId, 0);
         const diff = computeDiff(baseline.stores, freshResult.stores);
         const pending = [];

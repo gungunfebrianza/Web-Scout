@@ -1239,13 +1239,15 @@ async function main() {
       return;
     }
     if (sub === 'prune') {
-      let days; let noticeDays; let readDays; let confirm;
+      let days; let noticeDays; let readDays; let captureDays; let vacuum; let confirm;
       ({ args: fargs, value: days } = extractFlag(fargs, '--days'));
       ({ args: fargs, value: noticeDays } = extractFlag(fargs, '--notice-days'));
       ({ args: fargs, value: readDays } = extractFlag(fargs, '--read-days'));
+      ({ args: fargs, value: captureDays } = extractFlag(fargs, '--capture-days'));
+      ({ args: fargs, value: vacuum } = extractBooleanFlag(fargs, '--vacuum'));
       ({ args: fargs, value: confirm } = extractBooleanFlag(fargs, '--confirm'));
       const num = (v) => (v !== undefined ? Number(v) : undefined);
-      printResult(await request('POST', '/friction/prune', { days: num(days), noticeDays: num(noticeDays), readDays: num(readDays), confirm: confirm === true }));
+      printResult(await request('POST', '/friction/prune', { days: num(days), noticeDays: num(noticeDays), readDays: num(readDays), captureDays: num(captureDays), vacuum: vacuum === true, confirm: confirm === true }));
       return;
     }
     if (sub === 'resolve' || sub === 'unresolve' || sub === 'explain') {
@@ -1263,7 +1265,7 @@ async function main() {
       }
       return;
     }
-    throw new Error('friction requires a subcommand: explain <type> <selector> | resolve <type> <selector> [--note "..."] | resolve cluster <id> | unresolve <type> <selector> | list | session | targets [--filter t] [--sort s] [--limit n] | notices [--session id|all] [--since n] | next [--notice id] [--step n] [--confirm] | trend [<type> <selector>] [--sessions n] | watch [--for s] [--count n] | regressions [--fail] | config | prune [--days N] [--confirm]');
+    throw new Error('friction requires a subcommand: explain <type> <selector> | resolve <type> <selector> [--note "..."] | resolve cluster <id> | unresolve <type> <selector> | list | session | targets [--filter t] [--sort s] [--limit n] | notices [--session id|all] [--since n] | next [--notice id] [--step n] [--confirm] | trend [<type> <selector>] [--sessions n] | watch [--for s] [--count n] | regressions [--fail] | config | prune [--days N] [--capture-days N] [--vacuum] [--confirm]');
   }
 
   // known-issues promote <candidateId> --remediation "..." [--description "..."] [--signature "..."] [--confirm]

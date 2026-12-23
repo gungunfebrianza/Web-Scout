@@ -147,11 +147,15 @@ export function frictionRoutes(d) {
       let oldResults = null;
       let oldNotices = null;
       let oldReads = null;
+      let oldCaptures = null;
+      let vacuum = null;
       const given = (v) => v !== undefined && v !== null;
       try {
         if (given(body.days)) oldResults = dbApi.pruneOldResults({ days: body.days, dryRun: !confirm });
         if (given(body.noticeDays)) oldNotices = dbApi.pruneOldNotices({ days: body.noticeDays, dryRun: !confirm });
         if (given(body.readDays)) oldReads = dbApi.pruneOldReadRows({ days: body.readDays, types: PRUNABLE_READ_TYPES ? [...PRUNABLE_READ_TYPES] : Object.entries(COMMAND_TYPES).filter(([, meta]) => !meta.mutating).map(([t]) => t), dryRun: !confirm });
+        if (given(body.captureDays)) oldCaptures = dbApi.pruneOldCaptures({ days: body.captureDays, dryRun: !confirm });
+        if (body.vacuum === true && confirm) vacuum = dbApi.vacuumDatabase();
       } catch (err) { throw new HttpError(400, err.message); }
       if (confirm) broadcastUpdate('analytics', null);
       return {
@@ -160,7 +164,9 @@ export function frictionRoutes(d) {
         ...(oldResults ? { oldResults } : {}),
         ...(oldNotices ? { oldNotices } : {}),
         ...(oldReads ? { oldReads } : {}),
-        ...(!oldResults && !oldNotices && !oldReads ? { note: 'pass days (>= 7: result bodies), noticeDays (>= 7: what agents were told) and/or readDays (>= 90: old successful reads that no friction target, snapshot or diff depends on)' } : {}),
+        ...(oldCaptures ? { oldCaptures } : {}),
+        ...(vacuum ? { vacuum } : {}),
+        ...(!oldResults && !oldNotices && !oldReads && !oldCaptures && !vacuum ? { note: 'pass days (>= 7: result bodies), noticeDays (>= 7: what agents were told) and/or readDays (>= 90: old successful reads that no friction target, snapshot or diff depends on), captureDays (>= 30: console/network entries, Q&A, diffs and non-golden snapshots of ended sessions) and/or vacuum (return freed space to disk, needs confirm)' } : {}),
         ...(confirm ? {} : { hint: 'dry run - repeat with confirm:true to apply' }),
       };
     },
