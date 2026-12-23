@@ -607,8 +607,10 @@ function handleAgentMessage(text, agentName) {
     const session = dbApi.getCurrentSession();
     if (!session) return; // dropped - no active session, matches "context before action"
     try {
-      if (msg.type === 'console') dbApi.insertConsoleEntries(session.id, agentName, msg.entries);
-      else dbApi.insertNetEntries(session.id, agentName, msg.entries);
+      const { skipped, error } = msg.type === 'console'
+        ? dbApi.insertConsoleEntries(session.id, agentName, msg.entries)
+        : dbApi.insertNetEntries(session.id, agentName, msg.entries);
+      if (skipped) log(`dropped ${skipped} of ${msg.entries.length} ${msg.type} entries: ${error}`);
       broadcastUpdate(msg.type, session.id);
     } catch (err) {
       log(`failed to persist ${msg.type} event batch:`, err.message);
@@ -642,10 +644,20 @@ function keyOf(row, keyPath, fallbackIdx) {
   return `__nokey_${fallbackIdx}::${JSON.stringify(row)}`;
 }
 
+// A snapshot taken before values were tagged spells a Date as a string and carries no out-of-line key. Against
+// a newer one an untouched row would read as added, and "session cleanup" would delete it - so refuse.
+function assertComparableFormats(name, before, after) {
+  if (!before || !after || (before.format ?? 1) === (after.format ?? 1)) return;
+  const newer = (before.format ?? 1) > (after.format ?? 1) ? before : after;
+  if (!/"__webscout(Type|Key)":/.test(JSON.stringify(newer.rows))) return;
+  throw new HttpError(409, `store '${name}': these snapshots were taken by different web-scout agent versions and cannot be compared (dates and keys are recorded differently). Reload the tab and take a new baseline.`);
+}
+
 function computeDiff(beforeStores, afterStores) {
   const names = new Set([...Object.keys(beforeStores || {}), ...Object.keys(afterStores || {})]);
   const diff = {};
   for (const name of names) {
+    assertComparableFormats(name, beforeStores?.[name], afterStores?.[name]);
     const beforeEntry = beforeStores?.[name] ?? { keyPath: afterStores?.[name]?.keyPath ?? 'id', rows: [] };
     const afterEntry = afterStores?.[name] ?? { keyPath: beforeEntry.keyPath, rows: [] };
     const keyPath = afterEntry.keyPath ?? beforeEntry.keyPath ?? 'id';

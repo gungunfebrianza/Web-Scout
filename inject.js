@@ -39,7 +39,7 @@
   const loadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   // Hash of this file, sent on connect so the relay can tell a tab still running
   // an older inject.js from the one on disk. Restamp with `node build-id.mjs --stamp`.
-  const AGENT_BUILD = 'd042c999813c';
+  const AGENT_BUILD = 'a511f78432c5';
   // Sent once per connect (same lifecycle as loadId - a real navigation only, never
   // an in-page reconnect) so the relay can pin a session to the origin it was started
   // against and warn/refuse when a later command targets a DIFFERENT origin under the
@@ -230,6 +230,9 @@
     return { bodyPreview: out.slice(0, NET_BODY_CAPTURE_LIMIT), bodyTruncated: truncated || timedOut || out.length > NET_BODY_CAPTURE_LIMIT };
   }
 
+  // Body previews still being read. A command waits for them, so a "net" read right after an action sees
+  // the entry even though the app got its response first. Streams are left out: they would stall each command.
+  const pendingCaptures = new Set();
   const isTextLikeContentType = (ct) => !ct || /json|text\/|xml|javascript|problem\+/i.test(ct);
   const realFetch = window.fetch.bind(window);
   window.fetch = async function webScoutFetch(input, init) {
@@ -252,7 +255,7 @@
       // Never held up for the capture: the app gets its response now, the entry is recorded once
       // the preview is read. readBoundedPreview clones before its first await, so the clone is
       // taken while the body is still untouched.
-      readBoundedPreview(res, 3000).then(({ bodyPreview, bodyTruncated }) => {
+      const capture = readBoundedPreview(res, 3000).then(({ bodyPreview, bodyTruncated }) => {
         entry.bodyPreview = bodyPreview;
         entry.bodyTruncated = bodyTruncated;
         safeRecordNet(entry);
@@ -260,6 +263,10 @@
         entry.bodyPreview = `[body capture failed: ${bodyErr?.message || String(bodyErr)}]`;
         safeRecordNet(entry);
       });
+      if (!isStream) {
+        pendingCaptures.add(capture);
+        capture.finally(() => pendingCaptures.delete(capture));
+      }
     } else {
       safeRecordNet(entry);
     }
@@ -469,6 +476,8 @@
   // plain JSON comes out as the very same object.
   const TAG = '__webscoutType';
   const KEY_FIELD = '__webscoutKey';
+  // Stamped on each snapshotted store; a snapshot without it predates the tagging (relay.mjs computeDiff).
+  const SNAPSHOT_FORMAT = 2;
   const MAX_BINARY_BYTES = 4 * 1024 * 1024;
   const kindOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
   const TYPED_ARRAYS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'];
@@ -650,7 +659,7 @@
           const row = await encodeValue(rows[i]);
           encoded.push(keys ? attachKey(row, await encodeValue(keys[i])) : row);
         }
-        return [name, { keyPath, rows: encoded }];
+        return [name, { keyPath, rows: encoded, format: SNAPSHOT_FORMAT }];
       }));
       return Object.fromEntries(entries);
     } finally {
@@ -2550,6 +2559,7 @@
       const epochBefore = pageEpoch;
       const ctx = { avoidedBytes: 0 };
       try {
+        if (pendingCaptures.size) await Promise.allSettled([...pendingCaptures]);
         const result = await handler(msg.params || {}, ctx);
         safeSend(socket, { kind: 'reply', id: msg.id, ok: true, result, epoch: epochBefore, path: location.pathname, ...(ctx.avoidedBytes > 0 ? { avoided: ctx.avoidedBytes } : {}), ...(ctx.outlineOldBytes !== undefined ? { outlineOld: ctx.outlineOldBytes } : {}) });
       } catch (err) {

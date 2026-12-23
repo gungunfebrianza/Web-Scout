@@ -31,7 +31,7 @@ test('array rows survive a snapshot round trip', () => {
 
 test('one refused capture entry does not drop the rest of its batch', () => {
   const good = { level: 'error', message: 'kept', at: longAgo };
-  assert.deepEqual(db.insertConsoleEntries(session, 'default', [good, { level: 'info', message: 'refused', at: longAgo }, null]), { inserted: 1, skipped: 2 });
+  assert.partialDeepStrictEqual(db.insertConsoleEntries(session, 'default', [good, { level: 'info', message: 'refused', at: longAgo }, null]), { inserted: 1, skipped: 2 });
   assert.deepEqual(db.listConsoleEntries(session).map((e) => e.message), ['kept']);
   assert.equal(raw((c) => c.prepare("SELECT COUNT(*) AS n FROM text_blobs WHERE text = 'refused'").get().n), 0);
 });

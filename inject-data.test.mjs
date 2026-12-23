@@ -47,6 +47,7 @@ before(async () => {
     if (req.url.startsWith('/inject.js')) { res.writeHead(200, { 'Content-Type': 'text/javascript' }); res.end(inject); return; }
     // A big error body that never ends: the capture cancels its clone, the app's copy stays open.
     if (req.url.startsWith('/endless')) { openStreams.add(res); res.writeHead(500, { 'Content-Type': 'text/plain' }); res.write('e'.repeat(20000)); return; }
+    if (req.url.startsWith('/slow-error')) { res.writeHead(500, { 'Content-Type': 'text/plain' }); res.write('half '); setTimeout(() => res.end('done'), 600); return; }
     res.writeHead(200, { 'Content-Type': 'text/html' });
     res.end('<!doctype html><title>data</title><script src="/inject.js"></script>');
   });
@@ -109,6 +110,12 @@ test('patch refuses to change the key instead of inserting a second row', { skip
 test('fetch of a large, unfinished error body still resolves', { skip }, async () => {
   const status = await page.evaluate(`Promise.race([fetch('/endless').then((r) => r.status), new Promise((r) => setTimeout(() => r('hung'), 2000))])`);
   assert.equal(status, 500);
+});
+
+test('a net read right after a fetch waits for the body still being captured', { skip }, async () => {
+  await page.evaluate(`fetch('/slow-error').then(() => true)`);
+  const { entries } = (await command('net.log', {})).result;
+  assert.equal(entries.at(-1).bodyPreview, 'half done');
 });
 
 test('console capture bounds what it keeps of a huge value', { skip }, async () => {

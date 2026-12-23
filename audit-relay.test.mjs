@@ -10,6 +10,7 @@ const relay = await startTestRelay({ env: { WEBSCOUT_ALLOWED_ORIGINS: 'http://my
 const skip = relay.live;
 let agent;
 let dumps = 0;
+let datedFormat = 0; // 0 = an agent from before the tagging
 const snapshotCalls = [];
 const rows = [{ id: 1, kind: 'keep' }, { id: 2, kind: 'seed' }];
 
@@ -34,8 +35,12 @@ before(async () => {
   agent = await connectFakeAgent(relay.port, {
     'idb.dump': () => { dumps += 1; return { rows: [{ n: dumps }] }; },
     eval: () => { throw new Error('threw after writing'); },
-    'idb.snapshot': ({ where }) => {
+    'idb.snapshot': ({ where, stores }) => {
       snapshotCalls.push(where);
+      if (stores?.[0] === 'dated') {
+        const at = '2026-01-01T00:00:00.000Z';
+        return { stores: { dated: datedFormat ? { keyPath: 'at', format: datedFormat, rows: [{ at: { __webscoutType: 'Date', v: at } }] } : { keyPath: 'at', rows: [{ at }] } } };
+      }
       return { stores: { items: { keyPath: 'id', rows: rows.filter((r) => !where || r.kind === where.items?.kind) } } };
     },
   });
@@ -82,6 +87,16 @@ test('a command that ran is not reported failed when logging it fails', { skip }
     assert.equal(out.ok, true, out.error);
     c.exec('DROP TRIGGER refuse_log');
   } finally { c.close(); }
+});
+
+test('cleanup refuses a baseline taken before values were tagged', { skip }, async () => {
+  const base = await api('POST', '/state/snapshot', { stores: ['dated'] });
+  assert.ok(base.ok, base.error);
+  datedFormat = 2;
+  const session = await api('GET', '/sessions/current');
+  const plan = await api('POST', `/sessions/${session.ok ? session.result.id : 1}/cleanup`, { sinceSnapshotId: base.result.id, confirm: true });
+  assert.equal(plan.ok, false);
+  assert.match(plan.error, /take a new baseline/i);
 });
 
 test('analytics still answers over the windowed cache', { skip }, async () => {

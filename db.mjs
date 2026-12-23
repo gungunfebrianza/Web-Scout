@@ -611,6 +611,7 @@ function resolveStores(storesJson) {
       });
       const resolved = { rows: expandColumnDictionary(rawRows, entry.dict || null) };
       if (Object.prototype.hasOwnProperty.call(entry, 'keyPath')) resolved.keyPath = entry.keyPath;
+      if (entry.format !== undefined) resolved.format = entry.format;
       stores[name] = resolved;
     } else {
       stores[name] = entry;
@@ -1971,6 +1972,7 @@ export function saveSnapshot({ sessionId, actionId, stores, agentName, goldenNam
         refs[name].keyPath = entry.keyPath;
       }
       if (colDict) refs[name].dict = colDict.dict;
+      if (entry?.format !== undefined) refs[name].format = entry.format;
     }
     if (columnDictBytesSaved > 0) stmtBumpColumnDictSavings.run(columnDictBytesSaved);
     const refsJson = JSON.stringify(refs);
@@ -2155,19 +2157,21 @@ function hydrateConsoleEntry(r) {
 // included), never the rest of the batch.
 function insertEachEntry(entries, insertOne) {
   let skipped = 0;
+  let error = null;
   withImmediateTx(() => {
     for (const e of entries) {
       db.exec('SAVEPOINT capture_entry');
       try {
         insertOne(e);
-      } catch {
+      } catch (err) {
         db.exec('ROLLBACK TO capture_entry');
         skipped += 1;
+        error ??= err.message;
       }
       db.exec('RELEASE capture_entry');
     }
   });
-  return { inserted: entries.length - skipped, skipped };
+  return { inserted: entries.length - skipped, skipped, error };
 }
 
 export function insertConsoleEntries(sessionId, agentName, entries) {
