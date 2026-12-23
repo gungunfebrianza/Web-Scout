@@ -93,3 +93,59 @@ test('CLI: "crv serve" then "crv stop" end to end', async () => {
   assert.equal(stop.status, 0, stop.stderr);
   assert.equal(JSON.parse(stop.stdout).stopped, true, stop.stdout);
 });
+
+test('serve on a busy port reports failure instead of adopting the other server', async () => {
+  const http = await import('node:http');
+  const other = http.createServer((req, res) => res.end('other'));
+  const busy = await freePort();
+  await new Promise((r) => other.listen(busy, '127.0.0.1', r));
+  try {
+    const r = await startStaticServer({ dir: servedDir, port: busy });
+    assert.equal(r.started, false, JSON.stringify(r));
+    assert.match(r.reason, /already in use/);
+    assert.equal(readServePidfile(busy), null);
+  } finally {
+    other.close();
+  }
+});
+
+test('stop never signals a tracked pid that now belongs to another process', async () => {
+  const { spawn } = await import('node:child_process');
+  const { servePidfilePath } = await import('./serve-control.mjs');
+  const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  const p = await freePort();
+  try {
+    await new Promise((r) => setTimeout(r, 100));
+    fs.writeFileSync(servePidfilePath(p), JSON.stringify({ pid: bystander.pid, port: p, dir: servedDir }));
+    const r = await stopStaticServer({ port: p });
+    assert.equal(r.stopped, false);
+    assert.match(r.reason, /another process/);
+    await new Promise((res) => setTimeout(res, 100));
+    assert.equal(bystander.signalCode, null);
+    assert.equal(readServePidfile(p), null);
+  } finally {
+    bystander.kill();
+  }
+});
+
+test('a malformed URL gets a 400 and the server survives; a symlink out of the root is refused', async () => {
+  const { createStaticServer } = await import('./static-server.mjs');
+  const root = path.join(tmp, 'linkroot');
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, 'ok.txt'), 'ok');
+  fs.writeFileSync(path.join(tmp, 'secret.txt'), 'secret');
+  let linked = true;
+  try { fs.symlinkSync(path.join(tmp, 'secret.txt'), path.join(root, 'leak.txt')); } catch { linked = false; } // Windows without privilege
+  const server = createStaticServer(root);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    assert.equal((await fetch(`${base}/%`)).status, 400);
+    assert.equal((await fetch(`${base}/%00`)).status, 400);
+    assert.equal((await fetch(`${base}/ok.txt`)).status, 200);
+    if (linked) assert.equal((await fetch(`${base}/leak.txt`)).status, 403);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+});

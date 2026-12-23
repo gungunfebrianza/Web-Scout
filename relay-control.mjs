@@ -59,6 +59,29 @@ export function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; }
 }
 
+// The arguments a live process was started with, as one string; null when the OS will not say.
+function commandLineOf(pid) {
+  try {
+    if (process.platform === 'linux') return fs.readFileSync(`/proc/${Number(pid)}/cmdline`, 'utf8').split('\0').join(' ').trim() || null;
+    const r = process.platform === 'win32'
+      ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
+      : spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(Number(pid))], { encoding: 'utf8', timeout: 5000 });
+    return (r.stdout || '').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+// Is `pid` still the process a pidfile/registry entry was written for? The OS reuses pids, so "alive"
+// alone is not enough to signal one. true / false, or null when its command line cannot be read.
+export function pidRunsScript(pid, scriptName, ...args) {
+  const cmd = commandLineOf(pid);
+  if (cmd === null) return null;
+  const bare = ` ${cmd.replace(/"/g, '')} `;
+  const named = [' ', '/', '\\'].some((sep) => bare.includes(`${sep}${scriptName} `));
+  return named && args.every((a) => bare.includes(` ${a} `));
+}
+
 // A small append-only log of relay lifecycle events, next to the pidfile. It
 // exists because the client's autostart recovers from a kill so quietly that a
 // process blanket-killing `relay.mjs` (another session did, twice) went unnoticed.
@@ -119,7 +142,7 @@ export function findListeningPid(port) {
 
 export function resolveRelayPid(port) {
   const fromFile = readPidfile(port);
-  if (fromFile && Number(fromFile.port) === Number(port) && pidAlive(fromFile.pid)) return { pid: fromFile.pid, via: 'pidfile', startedAt: fromFile.startedAt };
+  if (fromFile && Number(fromFile.port) === Number(port) && pidAlive(fromFile.pid) && pidRunsScript(fromFile.pid, 'relay.mjs') !== false) return { pid: fromFile.pid, via: 'pidfile', startedAt: fromFile.startedAt };
   const fromOs = findListeningPid(port);
   return fromOs ? { pid: fromOs, via: 'port-lookup' } : null;
 }
@@ -281,6 +304,12 @@ export function reapLeakedRelays({ ageMs = REAP_AGE_MS, verbose = false, registr
     if (e.port === REAL_RELAY_PORT || !stale || !pidAliveLocal(e.pid)) {
       if (stale && !pidAliveLocal(e.pid) && e.dir) { try { fs.rmSync(e.dir, { recursive: true, force: true }); removedDirs += 1; } catch { /* already gone, or in use */ } }
       if (!stale || e.port === REAL_RELAY_PORT) kept.push(e);
+      continue;
+    }
+    const ours = pidRunsScript(e.pid, 'relay.mjs');
+    if (ours === null) { kept.push(e); continue; } // cannot tell right now - try again on a later pass
+    if (!ours) { // the pid was reused: drop the entry and its dir, leave the process alone
+      if (e.dir) { try { fs.rmSync(e.dir, { recursive: true, force: true }); removedDirs += 1; } catch { /* in use */ } }
       continue;
     }
     try { process.kill(e.pid); killedRelays += 1; if (verbose) console.error(`reapLeakedRelays: killed orphaned relay pid ${e.pid} on port ${e.port} (${Math.round(age / 60000)}min old)`); } catch { /* already gone */ }

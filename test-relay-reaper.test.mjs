@@ -28,10 +28,9 @@ function readRegistry(registryPath) {
 function appendEntry(registryPath, e) { fs.appendFileSync(registryPath, `${JSON.stringify(e)}\n`); }
 
 // A real, harmless, long-lived child process to stand in for an orphaned relay - real pid,
-// nothing web-scout-specific about it (the reaper only ever checks pid liveness + age + port,
-// never what the process actually is - see its own comment on why that is an accepted risk here).
-function spawnDummy() {
-  return spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+// only its arguments name relay.mjs, which is what the reaper checks before signalling a pid.
+function spawnDummy(arg = 'relay.mjs') {
+  return spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', arg]);
 }
 
 test('an old, alive entry is reaped: process killed, temp dir removed, registry entry gone', async () => {
@@ -95,4 +94,22 @@ test('an already-dead pid, once past the age window, is cleaned up (Ctrl-C mid-t
   assert.ok(!fs.existsSync(dir));
   assert.deepEqual(readRegistry(registryPath), []);
   fs.rmSync(path.dirname(registryPath), { recursive: true, force: true });
+});
+
+test('a reused pid (alive, but not a relay) is dropped from the registry and left running', async () => {
+  const registryPath = isolatedRegistry();
+  const bystander = spawnDummy('something-else');
+  try {
+    await new Promise((r) => setTimeout(r, 100));
+    appendEntry(registryPath, { pid: bystander.pid, port: 54324, dir: null, startedAt: new Date(0).toISOString() });
+    const r = reapLeakedRelays({ ageMs: 1, registryPath });
+    assert.equal(r.killedRelays, 0);
+    assert.deepEqual(readRegistry(registryPath), []);
+    await new Promise((res) => setTimeout(res, 100));
+    assert.equal(bystander.exitCode, null);
+    assert.equal(bystander.signalCode, null);
+  } finally {
+    bystander.kill();
+    fs.rmSync(path.dirname(registryPath), { recursive: true, force: true });
+  }
 });

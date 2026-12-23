@@ -1395,12 +1395,71 @@ const pendingActions = new Map();
 // scheduling fix, not a threading one - the DOM is single-thread no matter
 // what fetches it; the actual cost is redundant full rebuilds, not a lack
 // of parallelism.
+// Trailing debounce that never overlaps an async fn with itself (a call during a run queues exactly one
+// more) and, under a continuous stream of events, still fires at least every maxWait.
 function debounce(fn, ms) {
-  let timer = null;
-  return (...args) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), ms);
+  const maxWait = Math.max(ms * 4, 1000);
+  let timer = null, since = 0, running = false, again = null;
+  const run = async (args) => {
+    timer = null; since = 0;
+    if (running) { again = args; return; }
+    running = true;
+    try { await fn(...args); } finally {
+      running = false;
+      if (again) { const next = again; again = null; run(next); }
+    }
   };
+  return (...args) => {
+    const now = Date.now();
+    if (!since) since = now;
+    clearTimeout(timer);
+    timer = setTimeout(() => run(args), Math.max(0, Math.min(ms, since + maxWait - now)));
+  };
+}
+
+// True when `value` differs from the last render under `key`, or that render is old enough that the
+// relative times in it ("5m ago") have gone stale. Keeps an idle poll from rebuilding identical panels.
+const renderedSig = new Map();
+function payloadChanged(key, value) {
+  const sig = JSON.stringify(value ?? null);
+  const prev = renderedSig.get(key);
+  if (prev && prev.sig === sig && Date.now() - prev.at < 60000) return false;
+  renderedSig.set(key, { sig, at: Date.now() });
+  return true;
+}
+
+// Fetch for the selected session. Returns STALE when the viewer has switched sessions meanwhile, or a
+// request started later has already answered: either way these rows must not be rendered.
+const STALE = Symbol('stale');
+const fetchStarted = {}, fetchApplied = {};
+async function sessionFetch(key, request) {
+  const sid = currentSessionId;
+  const seq = fetchStarted[key] = (fetchStarted[key] || 0) + 1;
+  const data = await request(sid);
+  if (sid !== currentSessionId || seq < (fetchApplied[key] || 0)) return STALE;
+  fetchApplied[key] = seq;
+  return data;
+}
+
+// Keyed tbody update: a row whose markup is unchanged keeps its node, so a new entry costs one new
+// row instead of rebuilding thousands.
+function patchRows(body, items) {
+  const old = new Map();
+  for (const tr of body.children) if (tr.rowKey !== undefined) old.set(tr.rowKey, tr);
+  let cursor = body.firstElementChild;
+  for (const { key, html } of items) {
+    let tr = old.get(key);
+    if (!tr || tr.rowHtml !== html) {
+      const t = document.createElement('template');
+      t.innerHTML = html;
+      tr = t.content.firstElementChild;
+      tr.rowKey = key;
+      tr.rowHtml = html;
+    }
+    if (tr === cursor) cursor = cursor.nextElementSibling;
+    else body.insertBefore(tr, cursor);
+  }
+  while (cursor) { const next = cursor.nextElementSibling; cursor.remove(); cursor = next; }
 }
 let pendingTickTimer = null;
 // Cached /health payload - refreshHealth() used to discard it after
@@ -1669,10 +1728,11 @@ async function refreshSessionPicker() {
   el('sessionSubtitle').textContent = `${filtered.length} session${filtered.length === 1 ? '' : 's'} tracked (${activeCount} active)`;
   const picker = el('sessionPicker');
   const prev = picker.value;
-  picker.innerHTML = filtered.map((s) => {
+  const options = filtered.map((s) => {
     const tags = s.tags?.length ? ` [${s.tags.join(',')}]` : '';
     return `<option value="${s.id}">#${s.id} [${s.status}] ${esc(s.goal)}${esc(tags)}</option>`;
   }).join('');
+  if (payloadChanged('sessionPicker', options)) picker.innerHTML = options;
   if (!filtered.length) {
     el('noSession').hidden = false;
     el('sessionPanel').hidden = true;
@@ -2508,7 +2568,8 @@ function renderTokenReport(report) {
 async function refreshTokenReport() {
   if (!currentSessionId) return;
   try {
-    const report = await api('GET', `/sessions/${currentSessionId}/token-report`);
+    const report = await sessionFetch('tokenReport', (sid) => api('GET', `/sessions/${sid}/token-report`));
+    if (report === STALE) return;
     renderTokenReport(report);
     renderStatStrip();
     panelTickSig('tokenSection', `${report.totalCalls}:${report.totalEstTokens}`);
@@ -2978,7 +3039,7 @@ function renderConsole(entries) {
   lastConsoleEntries = entries;
   el('consoleEmpty').hidden = entries.length > 0;
   const body = document.querySelector('#consoleTable tbody');
-  body.innerHTML = entries.map((c) => `<tr><td class="${levelAccentClass(c.level)}">${fmtTime(c.occurred_at)}</td><td>${esc(c.agent_name)}</td><td class="level-${esc(c.level)}">${esc(c.level)}</td><td>${esc(c.message)}</td></tr>`).join('');
+  patchRows(body, entries.map((c) => ({ key: c.id, html: `<tr><td class="${levelAccentClass(c.level)}">${fmtTime(c.occurred_at)}</td><td>${esc(c.agent_name)}</td><td class="level-${esc(c.level)}">${esc(c.level)}</td><td>${esc(c.message)}</td></tr>` })));
   renderConsoleErrorTrend(entries);
   refreshOpenCorrelatedEvidence();
 }
@@ -3033,11 +3094,11 @@ function renderNet(entries) {
   const rows = netSortByDuration
     ? [...entries].sort((a, b) => (netDurationMs(b) ?? -1) - (netDurationMs(a) ?? -1))
     : entries;
-  body.innerHTML = rows.map((n) => {
+  patchRows(body, rows.map((n) => {
     const ms = netDurationMs(n);
     const slow = ms !== null && ms >= settings.netSlowMs;
-    return `<tr><td class="${methodAccentClass(n.method)}">${fmtTime(n.occurred_at)}</td><td>${esc(n.agent_name)}</td><td>${esc(n.via)}</td><td>${esc(n.method)}</td><td>${esc(n.url)}</td><td>${n.status != null ? esc(n.status) : (n.error ? `ERR: ${esc(n.error)}` : '')}</td><td class="${slow ? 'net-slow' : ''}">${fmtDuration(ms)}</td></tr>`;
-  }).join('');
+    return { key: n.id, html: `<tr><td class="${methodAccentClass(n.method)}">${fmtTime(n.occurred_at)}</td><td>${esc(n.agent_name)}</td><td>${esc(n.via)}</td><td>${esc(n.method)}</td><td>${esc(n.url)}</td><td>${n.status != null ? esc(n.status) : (n.error ? `ERR: ${esc(n.error)}` : '')}</td><td class="${slow ? 'net-slow' : ''}">${fmtDuration(ms)}</td></tr>` };
+  }));
   renderNetLatencyStrip(entries);
   renderNetWaterfall(entries);
   refreshOpenCorrelatedEvidence();
@@ -3375,7 +3436,8 @@ async function refreshActions() {
   if (!currentSessionId) return false;
   if (lastActionsFp === null) showSkeletonRows('actionsTable', 4);
   const cap = Math.max(Number(settings.actionsRenderCap) || 500, 500);
-  const actions = await api('GET', `/sessions/${currentSessionId}/actions?limit=${cap}`);
+  const actions = await sessionFetch('actions', (sid) => api('GET', `/sessions/${sid}/actions?limit=${cap}`));
+  if (actions === STALE) return false;
   if (actionsPaused && lastActionsFp !== null) {
     pausedLatest = actions;
     updatePausePill();
@@ -3390,7 +3452,8 @@ async function refreshActions() {
 }
 async function refreshSnapshots() {
   if (!currentSessionId) return false;
-  const snapshots = await api('GET', `/sessions/${currentSessionId}/snapshots`);
+  const snapshots = await sessionFetch('snapshots', (sid) => api('GET', `/sessions/${sid}/snapshots`));
+  if (snapshots === STALE) return false;
   const fp = fingerprintRows(snapshots);
   if (fp === lastSnapshotsFp) return panelTick('snapshotsSection', false);
   if (panelHold('snapshotsSection', snapshots.length - lastSnapshots.length)) return false;
@@ -3400,7 +3463,8 @@ async function refreshSnapshots() {
 }
 async function refreshDiffs() {
   if (!currentSessionId) return false;
-  const diffs = await api('GET', `/sessions/${currentSessionId}/diffs`);
+  const diffs = await sessionFetch('diffs', (sid) => api('GET', `/sessions/${sid}/diffs`));
+  if (diffs === STALE) return false;
   const fp = fingerprintRows(diffs);
   if (fp === lastDiffsFp) return panelTick('diffsSection', false);
   if (panelHold('diffsSection', diffs.length - lastDiffs.length)) return false;
@@ -3415,7 +3479,8 @@ async function refreshDiffs() {
 async function refreshConsole() {
   if (!currentSessionId) return false;
   if (lastConsoleFp === null) showSkeletonRows('consoleTable', 4);
-  const entries = await api('GET', `/sessions/${currentSessionId}/console?limit=${settings.consoleNetFetchLimit}`);
+  const entries = await sessionFetch('console', (sid) => api('GET', `/sessions/${sid}/console?limit=${settings.consoleNetFetchLimit}`));
+  if (entries === STALE) return false;
   const fp = fingerprintRows(entries);
   if (fp === lastConsoleFp) return panelTick('consoleSection', false);
   if (panelHold('consoleSection', entries.length - lastConsoleEntries.length)) return false;
@@ -3426,7 +3491,8 @@ async function refreshConsole() {
 async function refreshNet() {
   if (!currentSessionId) return false;
   if (lastNetFp === null) showSkeletonRows('netTable', 4);
-  const entries = await api('GET', `/sessions/${currentSessionId}/net?limit=${settings.consoleNetFetchLimit}`);
+  const entries = await sessionFetch('net', (sid) => api('GET', `/sessions/${sid}/net?limit=${settings.consoleNetFetchLimit}`));
+  if (entries === STALE) return false;
   const fp = fingerprintRows(entries);
   if (fp === lastNetFp) return panelTick('netSection', false);
   if (panelHold('netSection', entries.length - lastNetEntries.length)) return false;
@@ -3436,7 +3502,8 @@ async function refreshNet() {
 }
 async function refreshQA() {
   if (!currentSessionId) return false;
-  const qa = await api('GET', `/sessions/${currentSessionId}/qa`);
+  const qa = await sessionFetch('qa', (sid) => api('GET', `/sessions/${sid}/qa`));
+  if (qa === STALE) return false;
   const fp = fingerprintRows(qa);
   if (fp === lastQaFp) return panelTick('qaSection', false);
   lastQaFp = fp;
@@ -3445,7 +3512,8 @@ async function refreshQA() {
 }
 async function refreshVerityRuns() {
   if (!currentSessionId) return false;
-  const runs = await api('GET', `/sessions/${currentSessionId}/verity-runs`);
+  const runs = await sessionFetch('verity', (sid) => api('GET', `/sessions/${sid}/verity-runs`));
+  if (runs === STALE) return false;
   const fp = fingerprintRows(runs);
   if (fp === lastVerityFp) return panelTick('veritySection', false);
   if (panelHold('veritySection', runs.length - lastVerityRuns.length)) return false;
@@ -4782,9 +4850,11 @@ el('wasteBySessionContainer').addEventListener('click', (e) => {
 let lastRepairActivity = null;
 async function refreshRepairActivity() {
   try { lastRepairActivity = await api('GET', '/repair/activity'); } catch { lastRepairActivity = null; }
-  renderRepairCost(lastAnalyticsData ?? {});
-  renderRepairFunnel();
-  renderRepairLedger();
+  if (payloadChanged('repairActivity', [lastRepairActivity, lastAnalyticsData?.sessionTokenTotals])) {
+    renderRepairCost(lastAnalyticsData ?? {});
+    renderRepairFunnel();
+    renderRepairLedger();
+  }
   panelTouch('repairFunnelSection');
   panelTouch('repairLedgerSection');
 }
@@ -4947,7 +5017,7 @@ function renderRepairStatus() {
 }
 async function refreshRepairStatus() {
   try { lastRepairConfig = await api('GET', '/repair/config'); } catch { lastRepairConfig = null; }
-  renderRepairStatus();
+  if (payloadChanged('repairConfig', lastRepairConfig)) renderRepairStatus();
   panelTouch('repairSection');
 }
 el('repairToggleBtn').addEventListener('click', async () => {
@@ -5076,14 +5146,14 @@ function renderHostFootprint() {
 
 async function refreshHost({ slow = false, fresh = false } = {}) {
   try { lastHost = await api('GET', `/host/health${fresh ? '?fresh=1' : ''}`); } catch { lastHost = null; }
-  renderHostTiles(); renderHostDirs(); renderHostOrphans();
+  if (payloadChanged('hostHealth', lastHost)) { renderHostTiles(); renderHostDirs(); renderHostOrphans(); }
   panelTouch('hostHealthSection'); panelTouch('hostDirsSection'); panelTouch('hostOrphansSection');
   if (!slow && Date.now() - hostSlowFetchedAt < 30000) return;
   hostSlowFetchedAt = Date.now();
   const get = async (p) => { try { return await api('GET', p); } catch { return undefined; } };
   const [trend, sessions, footprint, testRun] = await Promise.all([get('/host/trend'), get('/host/sessions'), get('/host/footprint'), get('/host/test-run')]);
   lastHostTrend = trend ?? null; lastHostSessions = sessions ?? null; lastHostFootprint = footprint ?? null; lastHostTestRun = testRun === undefined ? undefined : testRun;
-  renderHostTrend(); renderHostSessions(); renderHostTestRun(); renderHostFootprint();
+  if (payloadChanged('hostSlow', [lastHostTrend, lastHostSessions, lastHostTestRun, lastHostFootprint])) { renderHostTrend(); renderHostSessions(); renderHostTestRun(); renderHostFootprint(); }
   for (const id of ['hostTrendSection', 'hostSessionsSection', 'hostTestRunSection', 'hostFootprintSection']) panelTouch(id);
 }
 
@@ -5245,8 +5315,13 @@ async function refreshFriction(opts = {}) {
   try {
     const a = await api('GET', '/analytics');
     lastAnalyticsData = a;
-    renderAllSessionsHero(a);
-    renderCrossSessionCharts(a, opts && typeof opts === 'object' && opts.force ? { force: true } : {});
+    const force = !!(opts && typeof opts === 'object' && opts.force);
+    if (payloadChanged('analytics', a) || force) {
+      renderAllSessionsHero(a);
+      renderCrossSessionCharts(a, force ? { force: true } : {});
+    } else {
+      renderFrictionDetail(a, {}); // holds its own render while a form is open, so it must see every tick
+    }
     renderFriction(a);
     renderTokenTrend();
     panelTickAnalytics(a);
@@ -5341,6 +5416,16 @@ const KIND_REFRESH = {
   analytics: () => { renderFrictionCheck(); renderFrictionReview(); renderFrictionSnoozes(); renderFrictionTrends(); renderFrictionRegressions(); },
 };
 
+// A hidden tab only notes which panels moved and refreshes each once when it is looked at again (an
+// ended session is never re-polled, so these events cannot simply be dropped).
+const HEAVY_KINDS = new Set(['action', 'snapshot', 'diff', 'console', 'net', 'verity']);
+const missedWhileHidden = new Set();
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  for (const kind of missedWhileHidden) Promise.resolve(KIND_REFRESH[kind]()).catch(() => {});
+  missedWhileHidden.clear();
+});
+
 let activeEventSource = null;
 function connectEvents() {
   if (activeEventSource) { try { activeEventSource.close(); } catch { /* ignore */ } }
@@ -5365,7 +5450,10 @@ function connectEvents() {
         if (p.sessionId === currentSessionId && (!data.agentName || p.agentName === data.agentName)) pendingActions.delete(key);
       }
     }
-    if (data.sessionId === null || data.sessionId === currentSessionId) Promise.resolve(refresh()).catch(() => {});
+    if (data.sessionId === null || data.sessionId === currentSessionId) {
+      if (document.hidden && HEAVY_KINDS.has(data.kind)) { missedWhileHidden.add(data.kind); return; }
+      Promise.resolve(refresh()).catch(() => {});
+    }
   });
   window.addEventListener('pagehide', () => { try { es.close(); } catch { /* ignore */ } }, { once: true });
 }

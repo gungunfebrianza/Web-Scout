@@ -25,25 +25,40 @@ const MIME_TYPES = {
 // Resolves a request path against `root`, refusing anything that escapes it (a `..` segment,
 // or a symlink target outside it) rather than serving it - a static server for an arbitrary
 // worktree dir must never become a way to read files outside that dir.
+const isInside = (root, p) => {
+  const rel = path.relative(root, p);
+  return !(rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel));
+};
+
+// null = escapes the root; undefined = not a usable URL path (e.g. "/%").
 function resolveSafe(root, urlPath) {
-  const decoded = decodeURIComponent(urlPath.split('?')[0]);
-  const rel = decoded.replace(/^\/+/, '');
-  const resolved = path.resolve(root, rel || '.');
-  const relToRoot = path.relative(root, resolved);
-  if (relToRoot.startsWith('..') || path.isAbsolute(relToRoot)) return null;
-  return resolved;
+  let decoded;
+  try { decoded = decodeURIComponent(urlPath.split('?')[0]); } catch { return undefined; }
+  if (decoded.includes('\0')) return undefined; // fs throws synchronously on a NUL byte
+  const resolved = path.resolve(root, decoded.replace(/^\/+/, '') || '.');
+  return isInside(root, resolved) ? resolved : null;
 }
 
 export function createStaticServer(root) {
   return http.createServer((req, res) => {
+    // Lets "crv serve" tell its own child apart from whatever else might be answering on the port.
+    res.setHeader('X-Webscout-Serve-Pid', String(process.pid));
     let filePath = resolveSafe(root, req.url || '/');
-    if (!filePath) { res.writeHead(403); res.end('forbidden'); return; }
+    if (filePath === undefined) { res.writeHead(400); res.end('bad request'); return; }
+    if (filePath === null) { res.writeHead(403); res.end('forbidden'); return; }
     fs.stat(filePath, (err, stat) => {
       if (!err && stat.isDirectory()) filePath = path.join(filePath, 'index.html');
-      fs.readFile(filePath, (readErr, data) => {
-        if (readErr) { res.writeHead(404); res.end('not found'); return; }
-        res.writeHead(200, { 'Content-Type': MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream' });
-        res.end(data);
+      // The check above is on the spelled path; a symlink inside the root can still point out of it.
+      fs.realpath(filePath, (linkErr, real) => {
+        if (linkErr) { res.writeHead(404); res.end('not found'); return; }
+        fs.realpath(root, (rootErr, realRoot) => {
+          if (rootErr || !isInside(realRoot, real)) { res.writeHead(403); res.end('forbidden'); return; }
+          fs.readFile(real, (readErr, data) => {
+            if (readErr) { res.writeHead(404); res.end('not found'); return; }
+            res.writeHead(200, { 'Content-Type': MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream' });
+            res.end(data);
+          });
+        });
       });
     });
   });
