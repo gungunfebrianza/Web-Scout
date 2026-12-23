@@ -137,8 +137,15 @@ export function stateRoutes(d) {
       const failed = [];
       let anyRestored = false;
       for (const store of stores) {
-        const rows = snapshot.stores[store].rows || [];
+        let rows = snapshot.stores[store].rows || [];
         let count = 0;
+        // An out-of-line store's rows carry their key (inject.js attachKey). One taken before that
+        // has none, and putting it back would ADD rows under new keys rather than overwrite.
+        if (snapshot.stores[store].keyPath === null) {
+          const keyed = (r) => !!r && typeof r === 'object' && (r.__webscoutType === 'keyed' || Object.prototype.hasOwnProperty.call(r, '__webscoutKey'));
+          for (const row of rows) if (!keyed(row)) failed.push({ store, error: 'snapshot has no key for this out-of-line-key row (taken by an older agent) - not restored, take a new snapshot', row });
+          rows = rows.filter(keyed);
+        }
         // Fast path: batch via idb.putMany when restoring multiple rows, falling back to
         // per-row idb.put on any error without polluting the action log with a failed batch row.
         if (rows.length > 1) {

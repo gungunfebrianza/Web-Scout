@@ -39,7 +39,7 @@
   const loadId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   // Hash of this file, sent on connect so the relay can tell a tab still running
   // an older inject.js from the one on disk. Restamp with `node build-id.mjs --stamp`.
-  const AGENT_BUILD = 'd9330432f59a';
+  const AGENT_BUILD = 'd042c999813c';
   // Sent once per connect (same lifecycle as loadId - a real navigation only, never
   // an in-page reconnect) so the relay can pin a session to the origin it was started
   // against and warn/refuse when a later command targets a DIFFERENT origin under the
@@ -172,7 +172,14 @@
     for (const f of captureBodyFilters) if (url.includes(f)) return true;
     return false;
   }
+  // Entry COUNT is capped below; these cap what one entry can hold (a data: URL or a
+  // minified stack is easily megabytes, and 500 of those sit in the page's memory).
+  const MAX_URL_CHARS = 2048;
+  const MAX_ERROR_CHARS = 16384;
+  const clip = (v, max) => (typeof v === 'string' && v.length > max ? `${v.slice(0, max)}...(+${v.length - max} chars)` : v);
   function recordNet(entry) {
+    entry.url = clip(entry.url, MAX_URL_CHARS);
+    if (entry.error !== undefined) entry.error = clip(entry.error, MAX_ERROR_CHARS);
     pageEpoch += 1;
     netLog.push(entry);
     if (netLog.length > MAX_NET_LOG) netLog.shift();
@@ -200,7 +207,7 @@
     let timedOut = false;
     const deadlineTimer = setTimeout(() => {
       timedOut = true;
-      try { reader.cancel(); } catch { /* ignore */ }
+      reader.cancel().catch(() => {});
     }, timeoutMs);
     try {
       while (out.length <= NET_BODY_CAPTURE_LIMIT && !timedOut) {
@@ -209,7 +216,9 @@
         out += decoder.decode(value, { stream: true });
         if (out.length > NET_BODY_CAPTURE_LIMIT) {
           truncated = true;
-          try { await reader.cancel(); } catch { /* ignore */ }
+          // Not awaited: a clone is one branch of a tee, and its cancel() settles only once the
+          // OTHER branch (the app's) is cancelled or drained too - awaiting it hung the caller.
+          reader.cancel().catch(() => {});
           break;
         }
       }
@@ -240,26 +249,17 @@
     const autoErrorBody = res.status >= 400 && !isStream && isTextLikeContentType(ct);
     const shouldCapture = urlMatchesCaptureFilter(url) || autoErrorBody;
     if (shouldCapture) {
-      if (isStream) {
-        // Never block streaming responses: capture first 4KB chunk asynchronously with a 3s timeout.
-        readBoundedPreview(res, 3000).then(({ bodyPreview, bodyTruncated }) => {
-          entry.bodyPreview = bodyPreview;
-          entry.bodyTruncated = bodyTruncated;
-          safeRecordNet(entry);
-        }).catch((bodyErr) => {
-          entry.bodyPreview = `[body capture failed: ${bodyErr?.message || String(bodyErr)}]`;
-          safeRecordNet(entry);
-        });
-      } else {
-        try {
-          const { bodyPreview, bodyTruncated } = await readBoundedPreview(res, 3000);
-          entry.bodyPreview = bodyPreview;
-          entry.bodyTruncated = bodyTruncated;
-        } catch (bodyErr) {
-          entry.bodyPreview = `[body capture failed: ${bodyErr?.message || String(bodyErr)}]`;
-        }
+      // Never held up for the capture: the app gets its response now, the entry is recorded once
+      // the preview is read. readBoundedPreview clones before its first await, so the clone is
+      // taken while the body is still untouched.
+      readBoundedPreview(res, 3000).then(({ bodyPreview, bodyTruncated }) => {
+        entry.bodyPreview = bodyPreview;
+        entry.bodyTruncated = bodyTruncated;
         safeRecordNet(entry);
-      }
+      }).catch((bodyErr) => {
+        entry.bodyPreview = `[body capture failed: ${bodyErr?.message || String(bodyErr)}]`;
+        safeRecordNet(entry);
+      });
     } else {
       safeRecordNet(entry);
     }
@@ -347,20 +347,67 @@
   const consoleLog = [];
   const MAX_CONSOLE_LOG = 500;
   const MAX_CONSOLE_ARG_CHARS = 8192;
+  // JSON.stringify that stops once it has `limit` chars. The real one serializes the whole value
+  // first - a console.error(hugeState) then costs the page's main thread seconds to keep 8KB.
+  function boundedJson(value, limit) {
+    let out = '';
+    const full = () => out.length > limit;
+    const ancestors = new Set();
+    const skip = (v) => v === undefined || typeof v === 'function' || typeof v === 'symbol';
+    const write = (v, depth) => {
+      if (v && typeof v.toJSON === 'function') v = v.toJSON();
+      if (typeof v === 'string') { out += JSON.stringify(v.length > limit ? v.slice(0, limit) : v); return; }
+      if (v === null || typeof v !== 'object') { out += typeof v === 'bigint' ? `"${v}n"` : String(JSON.stringify(v)); return; }
+      if (ancestors.has(v)) { out += '"[circular]"'; return; }
+      if (depth > 20) { out += '"[too deep]"'; return; }
+      ancestors.add(v);
+      if (Array.isArray(v)) {
+        out += '[';
+        for (let i = 0; i < v.length && !full(); i += 1) {
+          if (i) out += ',';
+          if (skip(v[i])) out += 'null'; else write(v[i], depth + 1);
+        }
+        out += ']';
+      } else {
+        out += '{';
+        let first = true;
+        for (const k in v) {
+          if (full()) break;
+          if (!Object.prototype.hasOwnProperty.call(v, k) || skip(v[k])) continue;
+          out += `${first ? '' : ','}${JSON.stringify(k)}:`;
+          first = false;
+          write(v[k], depth + 1);
+        }
+        out += '}';
+      }
+      ancestors.delete(v);
+    };
+    if (skip(value)) return undefined;
+    write(value, 0);
+    return out;
+  }
+
   function stringifyArg(a) {
     let s;
+    let bounded = false;
     if (typeof a === 'string') s = a;
     else if (a instanceof Error) s = a.stack || `${a.name}: ${a.message}`;
     else {
-      try { s = JSON.stringify(a); } catch {
+      try { s = boundedJson(a, MAX_CONSOLE_ARG_CHARS); bounded = true; } catch {
         try { s = String(a); } catch { s = '[unserializable]'; }
       }
     }
     if (s === undefined) return 'undefined';
-    return s.length > MAX_CONSOLE_ARG_CHARS ? `${s.slice(0, MAX_CONSOLE_ARG_CHARS)}...(+${s.length - MAX_CONSOLE_ARG_CHARS} chars)` : s;
+    if (s.length <= MAX_CONSOLE_ARG_CHARS) return s;
+    const rest = bounded && typeof a === 'object' ? 'truncated' : `+${s.length - MAX_CONSOLE_ARG_CHARS} chars`;
+    return `${s.slice(0, MAX_CONSOLE_ARG_CHARS)}...(${rest})`;
   }
+  const MAX_CONSOLE_ARGS = 20;
+  const joinArgs = (args) => clip(args.slice(0, MAX_CONSOLE_ARGS).map(stringifyArg).join(' '), MAX_ERROR_CHARS);
   function recordConsole(entry) {
     try {
+      entry.message = clip(entry.message, MAX_ERROR_CHARS);
+      entry.stack = clip(entry.stack, MAX_ERROR_CHARS);
       pageEpoch += 1;
       consoleLog.push(entry);
       if (consoleLog.length > MAX_CONSOLE_LOG) consoleLog.shift();
@@ -371,12 +418,12 @@
 
   const realConsoleError = console.error.bind(console);
   console.error = function webScoutConsoleError(...args) {
-    try { recordConsole({ level: 'error', message: args.map(stringifyArg).join(' '), stack: null, at: new Date().toISOString() }); } catch { /* ignore */ }
+    try { recordConsole({ level: 'error', message: joinArgs(args), stack: null, at: new Date().toISOString() }); } catch { /* ignore */ }
     return realConsoleError(...args);
   };
   const realConsoleWarn = console.warn.bind(console);
   console.warn = function webScoutConsoleWarn(...args) {
-    try { recordConsole({ level: 'warn', message: args.map(stringifyArg).join(' '), stack: null, at: new Date().toISOString() }); } catch { /* ignore */ }
+    try { recordConsole({ level: 'warn', message: joinArgs(args), stack: null, at: new Date().toISOString() }); } catch { /* ignore */ }
     return realConsoleWarn(...args);
   };
   window.addEventListener('error', (event) => {
@@ -416,19 +463,157 @@
     });
   }
 
-  function readStore(db, storeName, where) {
+  // ---------- Snapshot value codec. A snapshot travels and is stored as JSON, which turns a Date
+  // into a string and a Map/Set/Blob into {} - and `state restore` would write that back over good
+  // data. Such values are tagged on the way out and rebuilt on the way in; a value that is already
+  // plain JSON comes out as the very same object.
+  const TAG = '__webscoutType';
+  const KEY_FIELD = '__webscoutKey';
+  const MAX_BINARY_BYTES = 4 * 1024 * 1024;
+  const kindOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
+  const TYPED_ARRAYS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'];
+  function toBase64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  const fromBase64 = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const unrestorable = (kind, extra) => ({ [TAG]: 'unrestorable', kind, ...extra });
+
+  async function encodeValue(v, ancestors = new Set()) {
+    if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
+    if (typeof v === 'number') return Number.isFinite(v) ? v : { [TAG]: 'number', v: String(v) };
+    if (v === undefined) return { [TAG]: 'undefined' };
+    if (typeof v === 'bigint') return { [TAG]: 'bigint', v: String(v) };
+    const kind = kindOf(v);
+    if (kind === 'Date') return { [TAG]: 'Date', v: Number.isNaN(v.getTime()) ? null : v.toISOString() };
+    if (kind === 'RegExp') return { [TAG]: 'RegExp', source: v.source, flags: v.flags };
+    if (kind === 'ArrayBuffer' || kind === 'DataView' || TYPED_ARRAYS.includes(kind)) {
+      const bytes = kind === 'ArrayBuffer' ? new Uint8Array(v) : new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      if (bytes.length > MAX_BINARY_BYTES) return unrestorable(kind, { size: bytes.length });
+      return { [TAG]: kind, b64: toBase64(bytes) };
+    }
+    if (kind === 'Blob' || kind === 'File') {
+      if (v.size > MAX_BINARY_BYTES) return unrestorable(kind, { size: v.size, type: v.type });
+      const meta = kind === 'File' ? { name: v.name, lastModified: v.lastModified } : {};
+      return { [TAG]: kind, type: v.type, ...meta, b64: toBase64(new Uint8Array(await v.arrayBuffer())) };
+    }
+    if (kind !== 'Array' && kind !== 'Object' && kind !== 'Map' && kind !== 'Set') return unrestorable(kind);
+    if (ancestors.has(v)) return unrestorable('circular');
+    ancestors.add(v);
+    try {
+      if (kind === 'Map') {
+        const entries = [];
+        for (const [k, x] of v) entries.push([await encodeValue(k, ancestors), await encodeValue(x, ancestors)]);
+        return { [TAG]: 'Map', entries };
+      }
+      if (kind === 'Set') {
+        const values = [];
+        for (const x of v) values.push(await encodeValue(x, ancestors));
+        return { [TAG]: 'Set', values };
+      }
+      let changed = false;
+      const child = async (x) => { const e = await encodeValue(x, ancestors); if (e !== x) changed = true; return e; };
+      if (kind === 'Array') {
+        const out = [];
+        for (const x of v) out.push(await child(x));
+        return changed ? out : v;
+      }
+      const entries = [];
+      for (const [k, x] of Object.entries(v)) entries.push([k, await child(x)]);
+      // A real field with the tag's name would be read back as a tag.
+      if (Object.prototype.hasOwnProperty.call(v, TAG)) return { [TAG]: 'Object', entries };
+      return changed ? Object.fromEntries(entries) : v;
+    } finally {
+      ancestors.delete(v);
+    }
+  }
+
+  function decodeValue(v) {
+    if (v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(decodeValue);
+    if (!Object.prototype.hasOwnProperty.call(v, TAG)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, decodeValue(x)]));
+    const t = v[TAG];
+    if (t === 'number') return Number(v.v);
+    if (t === 'undefined') return undefined;
+    if (t === 'bigint') return BigInt(v.v);
+    if (t === 'Date') return new Date(v.v === null ? NaN : v.v);
+    if (t === 'RegExp') return new RegExp(v.source, v.flags);
+    if (t === 'Map') return new Map(v.entries.map(([k, x]) => [decodeValue(k), decodeValue(x)]));
+    if (t === 'Set') return new Set(v.values.map(decodeValue));
+    if (t === 'Object') return Object.fromEntries(v.entries.map(([k, x]) => [k, decodeValue(x)]));
+    if (t === 'Blob') return new Blob([fromBase64(v.b64)], { type: v.type });
+    if (t === 'File') return new File([fromBase64(v.b64)], v.name, { type: v.type, lastModified: v.lastModified });
+    if (t === 'ArrayBuffer') return fromBase64(v.b64).buffer;
+    if (t === 'DataView') return new DataView(fromBase64(v.b64).buffer);
+    if (TYPED_ARRAYS.includes(t)) return new window[t](fromBase64(v.b64).buffer);
+    throw new Error(`row holds a ${v.kind || t} value that the snapshot could not capture - it cannot be written back`);
+  }
+
+  // An out-of-line store's key is not inside its value, so the snapshot carries it alongside:
+  // as one extra field on an object row, as a wrapper around anything else.
+  function attachKey(encoded, encodedKey) {
+    if (encoded && typeof encoded === 'object' && !Array.isArray(encoded) && !Object.prototype.hasOwnProperty.call(encoded, TAG)) {
+      return { ...encoded, [KEY_FIELD]: encodedKey };
+    }
+    return { [TAG]: 'keyed', key: encodedKey, value: encoded };
+  }
+
+  // The (value, key) to hand to put() for one incoming row.
+  function toStored(row, keyPath) {
+    if (keyPath === null && row && typeof row === 'object') {
+      if (row[TAG] === 'keyed') return { value: decodeValue(row.value), key: decodeValue(row.key) };
+      if (Object.prototype.hasOwnProperty.call(row, KEY_FIELD)) {
+        const { [KEY_FIELD]: key, ...rest } = row;
+        return { value: decodeValue(rest), key: decodeValue(key) };
+      }
+    }
+    return { value: decodeValue(row), key: undefined };
+  }
+  const putRow = (os, { value, key }) => (key === undefined ? os.put(value) : os.put(value, key));
+
+  function rowProblems(row, keyPath, autoIncrement) {
+    const problems = [];
+    let stored;
+    try { stored = toStored(row, keyPath); } catch (err) { return [err.message]; }
+    const { value, key } = stored;
+    if (keyPath === null) {
+      if (key === undefined && !autoIncrement) problems.push('store uses out-of-line keys (keyPath: null) and is not autoIncrement - cannot put without an explicit out-of-line key');
+      return problems;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) problems.push('row must be a plain JSON object');
+    if (typeof keyPath === 'string' && value && typeof value === 'object' && valueAtPath(value, keyPath) === undefined && !autoIncrement) {
+      problems.push(`row is missing required keyPath field "${keyPath}" and the store is not autoIncrement`);
+    }
+    if (Array.isArray(keyPath)) {
+      const missing = keyPath.filter((k) => !value || valueAtPath(value, k) === undefined);
+      if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
+    }
+    return problems;
+  }
+
+  const sameKey = (a, b) => {
+    try { return indexedDB.cmp(a, b) === 0; } catch { return a === b; }
+  };
+
+  function readStore(db, storeName, where, withKeys) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeName, 'readonly');
       const store = tx.objectStore(storeName);
       const keyPath = store.keyPath;
       const req = store.getAll();
-      req.onsuccess = () => {
+      // Same transaction, same order, so keys[i] is rows[i]'s key.
+      const keysReq = withKeys && keyPath === null ? store.getAllKeys() : null;
+      tx.oncomplete = () => {
         let rows = req.result;
+        let keys = keysReq ? keysReq.result : null;
         if (where && typeof where === 'object') {
           const entries = Object.entries(where);
-          rows = rows.filter((r) => entries.every(([k, v]) => JSON.stringify(r?.[k]) === JSON.stringify(v)));
+          const keep = rows.map((r) => entries.every(([k, v]) => JSON.stringify(r?.[k]) === JSON.stringify(v)));
+          rows = rows.filter((_r, i) => keep[i]);
+          if (keys) keys = keys.filter((_k, i) => keep[i]);
         }
-        resolve({ keyPath, rows });
+        resolve({ keyPath, rows, ...(keys ? { keys } : {}) });
       };
       req.onerror = () => reject(req.error);
       tx.onabort = () => reject(tx.error || new Error(`readStore(${storeName}) transaction aborted`));
@@ -458,7 +643,15 @@
         const wanted = new Set(storeFilter);
         names = names.filter((n) => wanted.has(n));
       }
-      const entries = await Promise.all(names.map(async (name) => [name, await readStore(db, name, where)]));
+      const entries = await Promise.all(names.map(async (name) => {
+        const { keyPath, rows, keys } = await readStore(db, name, where, true);
+        const encoded = [];
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = await encodeValue(rows[i]);
+          encoded.push(keys ? attachKey(row, await encodeValue(keys[i])) : row);
+        }
+        return [name, { keyPath, rows: encoded }];
+      }));
       return Object.fromEntries(entries);
     } finally {
       db.close();
@@ -1554,24 +1747,13 @@
           const keyPath = os.keyPath;
           if (dryRun) {
             const autoIncrement = os.autoIncrement;
-            const problems = [];
-            if (!row || typeof row !== 'object' || Array.isArray(row)) problems.push('row must be a plain JSON object');
-            if (keyPath === null && !autoIncrement) {
-              problems.push('store uses out-of-line keys (keyPath: null) and is not autoIncrement - cannot put without an explicit out-of-line key');
-            }
-            if (typeof keyPath === 'string' && row && typeof row === 'object' && valueAtPath(row, keyPath) === undefined && !autoIncrement) {
-              problems.push(`row is missing required keyPath field "${keyPath}" and the store is not autoIncrement`);
-            }
-            if (Array.isArray(keyPath)) {
-              const missing = keyPath.filter((k) => !row || valueAtPath(row, k) === undefined);
-              if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
-            }
+            const problems = rowProblems(row, keyPath, autoIncrement);
             done(resolve, { dryRun: true, store, keyPath, autoIncrement, valid: problems.length === 0, problems });
             return;
           }
           let key;
           let storedRow = row;
-          const req = os.put(row);
+          const req = putRow(os, toStored(row, keyPath));
           req.onsuccess = () => {
             key = req.result;
             if (typeof keyPath === 'string' && row && typeof row === 'object' && !(keyPath in row)) {
@@ -1600,18 +1782,7 @@
             const keyPath = os.keyPath;
             const autoIncrement = os.autoIncrement;
             const results = rows.map((row, index) => {
-              const problems = [];
-              if (!row || typeof row !== 'object' || Array.isArray(row)) problems.push('row must be a plain JSON object');
-              if (keyPath === null && !autoIncrement) {
-                problems.push('store uses out-of-line keys (keyPath: null) and is not autoIncrement');
-              }
-              if (typeof keyPath === 'string' && row && typeof row === 'object' && valueAtPath(row, keyPath) === undefined && !autoIncrement) {
-                problems.push(`row is missing required keyPath field "${keyPath}" and the store is not autoIncrement`);
-              }
-              if (Array.isArray(keyPath)) {
-                const missing = keyPath.filter((k) => !row || valueAtPath(row, k) === undefined);
-                if (missing.length) problems.push(`row is missing compound keyPath field(s): ${missing.join(', ')}`);
-              }
+              const problems = rowProblems(row, keyPath, autoIncrement);
               return { index, valid: problems.length === 0, problems };
             });
             done(resolve, { dryRun: true, store, keyPath, autoIncrement, validCount: results.filter((r) => r.valid).length, invalidCount: results.filter((r) => !r.valid).length, results });
@@ -1627,7 +1798,7 @@
           tx.onabort = () => done(reject, tx.error || new Error('idb.putMany transaction aborted'));
           rows.forEach((row, index) => {
             try {
-              const req = os.put(row);
+              const req = putRow(os, toStored(row, keyPath));
               req.onsuccess = () => {
                 const key = req.result;
                 let storedRow = row;
@@ -1638,7 +1809,10 @@
               };
               req.onerror = (event) => {
                 failed.push({ index, row, error: req.error?.message || String(req.error) });
+                // preventDefault keeps the transaction alive; stopPropagation keeps the error from
+                // reaching tx.onerror, which would report a failed batch whose other rows commit.
                 event.preventDefault();
+                event.stopPropagation();
               };
             } catch (err) {
               failed.push({ index, row, error: err?.message || String(err) });
@@ -1660,11 +1834,15 @@
           const os = tx.objectStore(store);
           let existing;
           let merged;
-          const getReq = os.get(key);
+          const getReq = os.get(decodeValue(key));
           getReq.onsuccess = () => {
             existing = getReq.result;
             if (existing === undefined) { done(reject, new Error(`idb.patch found no existing row in '${store}' for key ${JSON.stringify(key)} - use "idb put" to insert a new row instead`)); return; }
-            merged = { ...existing, ...patch };
+            merged = { ...existing, ...decodeValue(patch) };
+            // A changed key would make put() INSERT a second row and leave the original in place.
+            const kp = os.keyPath;
+            const changedKey = (kp === null ? [] : [].concat(kp)).filter((p) => !sameKey(valueAtPath(existing, p), valueAtPath(merged, p)));
+            if (changedKey.length) { done(reject, new Error(`idb.patch cannot change the key field(s) ${changedKey.join(', ')} of '${store}' - put the new row and delete the old one instead`)); return; }
             try {
               const putReq = os.keyPath === null ? os.put(merged, key) : os.put(merged);
               putReq.onerror = () => done(reject, putReq.error);
@@ -1688,7 +1866,7 @@
         const done = (fn, val) => { if (settled) return; settled = true; try { db.close(); } catch { /* ignore */ } fn(val); };
         try {
           const tx = db.transaction(store, 'readwrite');
-          const req = tx.objectStore(store).delete(key);
+          const req = tx.objectStore(store).delete(decodeValue(key));
           req.onerror = () => done(reject, req.error);
           tx.oncomplete = () => done(resolve, { deleted: true });
           tx.onerror = () => done(reject, tx.error || new Error('idb.delete transaction failed'));
@@ -1713,9 +1891,9 @@
           tx.onabort = () => done(reject, tx.error || new Error('idb.deleteMany transaction aborted'));
           for (const key of keys || []) {
             try {
-              const req = os.delete(key);
+              const req = os.delete(decodeValue(key));
               req.onsuccess = () => { deletedKeys.push(key); };
-              req.onerror = (event) => { failedKeys.push(key); event.preventDefault(); };
+              req.onerror = (event) => { failedKeys.push(key); event.preventDefault(); event.stopPropagation(); };
             } catch {
               failedKeys.push(key);
             }
